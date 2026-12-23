@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import abc
 import asyncio
+import copy
 import inspect
 import json
 import logging
@@ -21,6 +22,22 @@ TASK_TV = tp.TypeVar("TASK_TV", bound="Task")
 PARAM = tp.ParamSpec("PARAM")
 RT = tp.TypeVar("RT")
 
+CLOSE_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+
+
+class TaskNotFoundError(ValueError):
+    pass
+
+
+def ensure_event_loop() -> asyncio.AbstractEventLoop:
+    """Python 3.14 no longer creates the main thread's event loop implicitly"""
+    try:
+        return asyncio.get_event_loop()
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        return loop
+
 
 class Task(tp.Generic[PARAM, RT]):
     def __init__(
@@ -36,7 +53,11 @@ class Task(tp.Generic[PARAM, RT]):
         self.timeout = timeout
 
     def config(self: TASK_TV, **__) -> TASK_TV:
-        return self
+        """
+        Return a configured copy. The registered task is shared by all callers,
+        so changing it in place would leak one call's config into another.
+        """
+        return copy.copy(self)
 
     def clean_config(self):
         pass
@@ -55,8 +76,10 @@ class Task(tp.Generic[PARAM, RT]):
         if self.oxalis.test:
             await self.__call__(*args, **kwargs)
         else:
-            await self.oxalis.send_task(self, *args, **kwargs)
-        self.clean_config()
+            try:
+                await self.oxalis.send_task(self, *args, **kwargs)
+            finally:
+                self.clean_config()
 
     def get_name(self) -> str:
         return ".".join((self.func.__module__, self.func.__name__))
@@ -80,6 +103,9 @@ class TaskCodec:
 
 
 class Oxalis(abc.ABC, tp.Generic[TASK_TV]):
+    # Close signals within this many seconds count as one: a worker can get the
+    # same request twice, from the process group and forwarded by the master.
+    CLOSE_SIGNAL_INTERVAL: tp.ClassVar[float] = 1.0
     READY_FILE_PATH: tp.ClassVar[str] = "/tmp/oxalis_ready"
     HEARTBEAT_FILE_PATH: tp.ClassVar[str] = "/tmp/oxalis_heartbeat"
 
@@ -87,7 +113,7 @@ class Oxalis(abc.ABC, tp.Generic[TASK_TV]):
         self,
         task_cls: tp.Type[TASK_TV],
         task_codec: TaskCodec = TaskCodec(),
-        pool: Pool = Pool(),
+        pool: tp.Optional[Pool] = None,
         timeout: float = 5.0,
         worker_num: int = 0,
         test: bool = False,
@@ -95,11 +121,15 @@ class Oxalis(abc.ABC, tp.Generic[TASK_TV]):
         self.task_cls = task_cls
         self.tasks: tp.Dict[str, TASK_TV] = {}
         self.task_codec = task_codec
-        self.pools: tp.List[Pool] = [pool]
+        self.pools: tp.List[Pool] = [pool or Pool()]
         self.running = False
         self.timeout = timeout
         self.test = test
         self._on_close_signal_count = 0
+        self._last_close_signal_ts = float("-inf")
+        self._master_pid: tp.Optional[int] = None
+        self._loop: tp.Optional[asyncio.AbstractEventLoop] = None
+        self._workers: tp.List[tp.Any] = []
         self.worker_num = worker_num or os.cpu_count()
         self.is_worker = False
         self.consuming_count = 0
@@ -139,23 +169,35 @@ class Oxalis(abc.ABC, tp.Generic[TASK_TV]):
         for task in self.tasks.values():
             logger.info(f"Registered Task: {task}")
 
-        signal.signal(signal.SIGINT, self.close)
-        signal.signal(signal.SIGTERM, self.close)
-        ps = []
-        for _ in range(self.worker_num):
-            ps.append(multiprocessing.Process(target=self.run_worker))
-            ps[-1].start()
-        for p in ps:
+        # Tasks and connections can't be pickled, so workers must be forked
+        ctx = multiprocessing.get_context("fork")
+        self._master_pid = os.getpid()
+        self._workers = [
+            ctx.Process(target=self.run_worker) for _ in range(self.worker_num)
+        ]
+        # Hold close signals until all workers exist; workers inherit the mask and
+        # release it in run_worker()
+        signal.pthread_sigmask(signal.SIG_BLOCK, CLOSE_SIGNALS)
+        try:
+            for sig in CLOSE_SIGNALS:
+                signal.signal(sig, self.close)
+            for p in self._workers:
+                p.start()
+        finally:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, CLOSE_SIGNALS)
+        for p in self._workers:
             p.join()
 
     def run_worker(self):
         logger.info(f"Run worker: {self}...")
         self.running = True
         self.is_worker = True
+        self._loop = loop = ensure_event_loop()
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, CLOSE_SIGNALS)
         self.on_worker_init()
-        asyncio.get_event_loop().run_until_complete(self.connect())
+        loop.run_until_complete(self.connect())
         self._run_worker()
-        asyncio.get_event_loop().run_until_complete(self.work())
+        loop.run_until_complete(self.work())
         self.on_worker_close()
 
     @abc.abstractmethod
@@ -213,7 +255,7 @@ class Oxalis(abc.ABC, tp.Generic[TASK_TV]):
     def load_task(self, content: bytes) -> tp.Tuple[TASK_TV, tp.Sequence, tp.Dict]:
         task_name, task_args, task_kwargs = self.task_codec.decode(content)
         if task_name not in self.tasks:
-            raise ValueError(f"task_name {task_name} not founded!")
+            raise TaskNotFoundError(f"task_name {task_name} not found!")
 
         return self.tasks[task_name], task_args, task_kwargs
 
@@ -231,12 +273,25 @@ class Oxalis(abc.ABC, tp.Generic[TASK_TV]):
         except BaseException as e:
             logger.exception(e)
 
-    def close(self, *_):
-        """Close self but wait pool"""
+    def close(self, signum: int = signal.SIGTERM, *_):
+        """Close self but wait pool, the master passes the signal to its workers"""
         if not self.is_worker:
+            if self._master_pid == os.getpid():
+                for p in self._workers:
+                    if p.is_alive():
+                        os.kill(p.pid, signum)
             return
+        now = time.monotonic()
+        if now - self._last_close_signal_ts < self.CLOSE_SIGNAL_INTERVAL:
+            return
+        self._last_close_signal_ts = now
         self._on_close_signal_count += 1
-        self.close_worker(force=self._on_close_signal_count >= 2)
+        force = self._on_close_signal_count >= 2
+        if self._loop:
+            # Called by a signal handler, which doesn't wake up a waiting loop
+            self._loop.call_soon_threadsafe(self.close_worker, force)
+        else:
+            self.close_worker(force)
 
     def on_worker_init(self):
         pass

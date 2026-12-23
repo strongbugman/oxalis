@@ -1,22 +1,34 @@
 import asyncio
-import os
 import time
 
 import pytest
 from redis.asyncio.client import Redis
+from redis.exceptions import ConnectionError
 
-from oxalis.redis import Oxalis, PubsubQueue
+import oxalis.redis
+from oxalis.pool import Pool
+from oxalis.redis import Oxalis, PubsubQueue, Queue
 
-redis: Redis = Redis(host=os.getenv("REDIS_HOST", "redis"))
+from .conftest import REDIS_URL
 
 
-@pytest.fixture(autouse=True)
-async def _redis():
-    await redis.flushdb()
+@pytest.fixture
+async def redis():
+    client = Redis.from_url(REDIS_URL)
+    await client.flushdb()
+    yield client
+    await client.close()
+
+
+async def run_for(app: Oxalis, seconds: float):
+    app.running = True
+    app._run_worker()
+    asyncio.get_running_loop().call_later(seconds, app.close_worker)
+    await app.work()
 
 
 @pytest.mark.asyncio
-async def test_redis():
+async def test_redis(redis):
     app = Oxalis(redis)
     await app.connect()
     pubsub_queue = PubsubQueue("fanout", consumer_count=1)
@@ -62,3 +74,114 @@ async def test_redis():
 
     app.test = True
     assert await task.delay() is None
+
+
+async def test_every_pubsub_queue_is_consumed(redis):
+    app = Oxalis(redis, timeout=0.2)
+    got = []
+
+    @app.register(queue=PubsubQueue("a"))
+    async def a():
+        got.append("a")
+
+    @app.register(queue=PubsubQueue("b"))
+    async def b():
+        got.append("b")
+
+    async def send():
+        await asyncio.sleep(0.5)
+        for _ in range(3):
+            await a.delay()
+            await b.delay()
+
+    await asyncio.gather(run_for(app, 1.5), send())
+    assert sorted(got) == ["a"] * 3 + ["b"] * 3
+
+
+async def test_scheduler_survives_connection_error(redis, monkeypatch):
+    app = Oxalis(redis, timeout=0.2)
+    got = []
+    calls = 0
+    zrangebyscore = redis.zrangebyscore
+
+    @app.register()
+    async def task():
+        got.append(1)
+
+    async def flaky(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ConnectionError("blip")
+        return await zrangebyscore(*args, **kwargs)
+
+    monkeypatch.setattr(redis, "zrangebyscore", flaky)
+    await task.config(delay_timeout=0.1).delay()
+    await run_for(app, 1.2)
+    assert got == [1]
+    assert await redis.zcard(app.delay_queue.name) == 0
+
+
+async def test_delayed_task_of_other_app_is_kept(redis):
+    app = Oxalis(redis, timeout=0.2)
+    other = Oxalis(redis, timeout=0.2)
+    got = []
+
+    @app.register()
+    async def mine():
+        got.append(1)
+
+    @other.register(queue=Queue("other"))
+    async def theirs():
+        pass
+
+    # more foreign messages than one page must not starve our own
+    for _ in range(120):
+        await theirs.config(delay_timeout=0.01).delay()
+    await mine.config(delay_timeout=0.1).delay()
+    await run_for(app, 1.2)
+    assert got == [1]
+    assert await redis.zcard(app.delay_queue.name) == 120
+
+
+async def test_config_is_per_call(redis):
+    app = Oxalis(redis)
+
+    @app.register()
+    async def task(_=None):
+        pass
+
+    await asyncio.gather(
+        task.config(delay_timeout=100).delay(),
+        task.config(delay_timeout=200).delay(),
+    )
+    members = await redis.zrange(app.delay_queue.name, 0, -1, withscores=True)
+    assert [round((ts - time.time()) / 100) for _, ts in members] == [1, 2]
+    with pytest.raises(TypeError):
+        await task.config(delay_timeout=50).delay(object())
+    assert task.delay_timeout is None
+
+
+async def test_task_timeout_can_exceed_pool_default(redis, monkeypatch):
+    class ShortPool(Pool):
+        def __init__(self, name="", limit=0, concurrency=100, timeout=0.3):
+            super().__init__(name, limit, concurrency, timeout)
+
+    monkeypatch.setattr(oxalis.redis, "Pool", ShortPool)
+    app = Oxalis(redis, timeout=0.2)
+    done = []
+
+    @app.register(timeout=5)
+    async def slow():
+        await asyncio.sleep(0.8)
+        done.append("slow")
+
+    @app.register(timeout=0.1)
+    async def limited():
+        await asyncio.sleep(0.8)
+        done.append("limited")
+
+    await slow.delay()
+    await limited.delay()
+    await run_for(app, 1.5)
+    assert done == ["slow"]

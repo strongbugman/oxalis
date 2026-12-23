@@ -18,7 +18,7 @@ class Pool:
         self.concurrency = limit or concurrency
         self.timeout = timeout
         self.pending_queue: Queue[tp.Tuple[tp.Awaitable, float | None]] = Queue()
-        self.done_queue: Queue = Queue()
+        self._done_event = asyncio.Event()
         self.futures: tp.Set[asyncio.Future] = set()
         self.running_count = 0
         self.running = True
@@ -61,16 +61,21 @@ class Pool:
             if f:
                 return f
             else:
-                await self.done_queue.get()
+                await self._wait_any_done()
         return None
 
     @property
     def done(self) -> bool:
         return not (self.running_count or self.pending_queue.qsize())
 
+    async def _wait_any_done(self):
+        # set() wakes every current waiter, so clearing here can't lose a wakeup
+        self._done_event.clear()
+        await self._done_event.wait()
+
     async def wait_done(self):
         while not self.done:
-            await self.done_queue.get()
+            await self._wait_any_done()
 
     def close(self, force=False):
         logger.info(f"Close {'(force)' if force else ''} {self}...")
@@ -90,6 +95,9 @@ class Pool:
         self.close(force=True)
 
     def check_future(self, f: asyncio.Future):
+        if f.cancelled():
+            logger.warning(f"Task cancelled in {self}")
+            return
         e = f.exception()
         if e:
             try:
@@ -99,7 +107,7 @@ class Pool:
 
     def on_future_done(self, f: asyncio.Future):
         self.running_count -= 1
-        self.done_queue.put_nowait(f)
+        self._done_event.set()
         self.check_future(f)
         self.futures.remove(f)
         try:

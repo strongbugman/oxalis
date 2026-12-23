@@ -15,6 +15,17 @@ from .pool import Pool
 
 TASK_TV = tp.TypeVar("TASK_TV", bound="Task")
 
+# Move a due message from the delay queue to its target in one step, so it's neither
+# lost on a connection error nor scheduled twice by concurrent workers.
+# KEYS: delay queue, target; ARGV: delayed member, RPUSH|PUBLISH, message
+MOVE_DELAYED_SCRIPT = """
+if redis.call('ZREM', KEYS[1], ARGV[1]) == 1 then
+    redis.call(ARGV[2], KEYS[2], ARGV[3])
+    return 1
+end
+return 0
+"""
+
 
 class Queue:
     NAME_PREFIX = "oxalis_queue_"
@@ -52,11 +63,9 @@ class Task(_Task[PARAM, RT]):
         delay_timeout: int | None = None,
         **__,
     ) -> TASK_TV:
-        self.delay_timeout = delay_timeout
-        return self
-
-    def clean_config(self) -> None:
-        self.delay_timeout = None
+        task = super().config()
+        task.delay_timeout = delay_timeout
+        return task
 
 
 class Oxalis(_Oxalis[Task]):
@@ -65,7 +74,7 @@ class Oxalis(_Oxalis[Task]):
         client: Redis,
         task_cls: tp.Type[Task] = Task,
         task_codec: TaskCodec = TaskCodec(),
-        pool: Pool = Pool(name="default", concurrency=10),
+        pool: tp.Optional[Pool] = None,
         timeout: float = 2.0,
         worker_num: int = 0,
         test: bool = False,
@@ -75,24 +84,18 @@ class Oxalis(_Oxalis[Task]):
         super().__init__(
             task_cls=task_cls,
             task_codec=task_codec,
-            pool=pool,
+            pool=pool or Pool(name="default", concurrency=10),
             timeout=timeout,
             worker_num=worker_num,
             test=test,
         )
         self.client = client
-        self.pubsub = client.pubsub()
         self.default_queue = Queue(default_queue_name)
         self.delay_queue = Queue(delay_queue_name)
-        self._receiving = False
+        self._unknown_delayed_tasks: tp.Set[str] = set()
 
     async def connect(self):
         await self.client.initialize()
-
-    async def wait_close(self):
-        while self.pubsub.connection is not None:
-            await asyncio.sleep(self.timeout)
-        await super().wait_close()
 
     async def disconnect(self):
         await self.client.close()
@@ -143,38 +146,58 @@ class Oxalis(_Oxalis[Task]):
         self, fetch_count: int = 100, time_offset: float = 0.05
     ):
         while self.running:
-            now_ts = time.time()
-            count = 0
-            for content, _ in await self.client.zrangebyscore(
-                self.delay_queue.name,
-                min=0,
-                max=now_ts + time_offset,
-                start=0,
-                num=fetch_count,
-                withscores=True,
-            ):
-                count += 1
-                if await self.client.zrem(
-                    self.delay_queue.name, content
-                ):  # avoid double schedule
-                    try:
-                        content = content[16:]
-                        task_name, _, _ = self.task_codec.decode(content)
-                        if task_name not in self.tasks:
-                            logger.warning(f"Received task {task_name} not found")
-                        else:
-                            task = self.tasks[task_name]
-                            if isinstance(task.queue, PubsubQueue):
-                                await self.client.publish(task.queue.name, content)
-                            else:
-                                await self.client.rpush(task.queue.name, content)
-                    except Exception as e:
-                        logger.exception(e)
-            if count < fetch_count:
+            try:
+                await self._schedule_due_messages(fetch_count, time_offset)
+            except Exception as e:
+                logger.exception(e)
+                await asyncio.sleep(self.timeout)
+            else:
                 await asyncio.sleep(time_offset)
 
+    async def _schedule_due_messages(self, fetch_count: int, time_offset: float):
+        max_score = time.time() + time_offset
+        skipped = 0
+        while self.running:
+            members = tp.cast(
+                tp.List[bytes],
+                await self.client.zrangebyscore(
+                    self.delay_queue.name,
+                    min=0,
+                    max=max_score,
+                    start=skipped,
+                    num=fetch_count,
+                ),
+            )
+            for member in members:
+                content = member[16:]  # strip the uuid added by send_task()
+                try:
+                    task, _, _ = self.load_task(content)
+                except Exception as e:
+                    # May belong to another app sharing this delay queue, so keep it
+                    skipped += 1
+                    if str(e) not in self._unknown_delayed_tasks:
+                        self._unknown_delayed_tasks.add(str(e))
+                        logger.warning(f"Skip delayed message: {e}")
+                    continue
+                command = "PUBLISH" if isinstance(task.queue, PubsubQueue) else "RPUSH"
+                await tp.cast(
+                    tp.Awaitable,
+                    self.client.eval(
+                        MOVE_DELAYED_SCRIPT,
+                        2,
+                        self.delay_queue.name,
+                        task.queue.name,
+                        member,  # type: ignore
+                        command,
+                        content,  # type: ignore
+                    ),
+                )
+            if len(members) < fetch_count:
+                return
+
     async def _receive_message(self, queue: Queue):
-        pool = Pool(name=queue.name, concurrency=queue.consumer_count)
+        # Timeout is applied per task in load_and_execute_task()
+        pool = Pool(name=queue.name, concurrency=queue.consumer_count, timeout=None)
         self.pools.append(pool)
         self.consuming_count += 1
         try:
@@ -183,7 +206,9 @@ class Oxalis(_Oxalis[Task]):
                 if not content:
                     continue
                 else:
-                    await pool.wait_spawn(self.on_message_receive(content[1]))
+                    await pool.wait_spawn(
+                        self.on_message_receive(tp.cast(bytes, content[1]))
+                    )
         except Exception as e:
             self.health = False
             raise e from None
@@ -191,14 +216,17 @@ class Oxalis(_Oxalis[Task]):
             self.consuming_count -= 1
 
     async def _receive_pubsub_message(self, queue: Queue):
-        pool = Pool(name=queue.name, concurrency=queue.consumer_count)
+        # Timeout is applied per task in load_and_execute_task()
+        pool = Pool(name=queue.name, concurrency=queue.consumer_count, timeout=None)
         self.pools.append(pool)
         self.consuming_count += 1
+        # A pubsub connection can't be read by several consumers
+        pubsub = self.client.pubsub()
         try:
             while self.running:
-                if not self.pubsub.subscribed:
-                    await self.pubsub.subscribe(queue.name)
-                content = await self.pubsub.get_message(
+                if not pubsub.subscribed:
+                    await pubsub.subscribe(queue.name)
+                content = await pubsub.get_message(
                     ignore_subscribe_messages=True, timeout=self.timeout
                 )
                 if not content:
@@ -209,8 +237,10 @@ class Oxalis(_Oxalis[Task]):
             self.health = False
             raise e from None
         finally:
-            self.consuming_count -= 1
-            await self.pubsub.close()
+            try:
+                await pubsub.close()
+            finally:
+                self.consuming_count -= 1
 
     def _run_worker(self):
         """

@@ -1,4 +1,6 @@
 import asyncio
+import gc
+import weakref
 
 import pytest
 
@@ -75,3 +77,27 @@ async def test_schedule_task():
     with pytest.raises(RuntimeError):
         pool.spawn(coro)
     await pool.wait_close()
+
+
+async def test_finished_futures_are_released():
+    pool = Pool(concurrency=-1)
+
+    async def cor():
+        pass
+
+    refs = [weakref.ref(pool.spawn(cor())) for _ in range(100)]
+    await pool.wait_done()
+    await asyncio.sleep(0)
+    gc.collect()
+    assert not [r for r in refs if r()]
+
+
+async def test_force_close():
+    pool = Pool(concurrency=2)
+    for _ in range(2):
+        pool.spawn(asyncio.sleep(60))
+    await asyncio.sleep(0)
+    pool.force_close()
+    # every waiter must be woken up
+    await asyncio.wait_for(asyncio.gather(pool.wait_done(), pool.wait_done()), 1)
+    assert not pool.futures

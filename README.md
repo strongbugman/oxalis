@@ -10,7 +10,7 @@ Distributed async task/job queue, like Celery for `asyncio` world
 
 ## Feature
 
-* Redis and AMQP(RabbitMQ etc.) support
+* Redis, AMQP(RabbitMQ etc.) and Kafka support
 * Task timeout and concurrency limit support
 * Delayed task(Both Redis and RabbitMQ) support
 * Cron task/job beater
@@ -20,10 +20,14 @@ Distributed async task/job queue, like Celery for `asyncio` world
 
 ```pip install oxalis```
 
+Workers are started with `fork`, so Windows is not supported.
+
 ## Example with Redis backend
 
 Define task:
 ```python
+import os
+
 from redis.asyncio.client import Redis
 from oxalis.redis import Oxalis
 
@@ -56,11 +60,20 @@ Run client(producer):
 ```python
 import asyncio
 
-asyncio.get_event_loop().run_until_complete(oxalis.connect())
-for i in range(10):
-    asyncio.get_event_loop().run_until_complete(hello_task.delay())
-    asyncio.get_event_loop().run_until_complete(hello_task.delay(_delay=1))  # delay execution after 1s
+async def main():
+    await oxalis.connect()
+    for i in range(10):
+        await hello_task.delay()
+        await hello_task.config(delay_timeout=1).delay()  # delay execution after 1s
+    await oxalis.disconnect()
+
+asyncio.run(main())
 ```
+
+`config()` returns a configured copy of the task, the registered task itself is not changed.
+
+Stop the worker with `SIGTERM` or `SIGINT` to the master process: workers finish their running tasks first.
+A second signal (at least 1s later) forces them to stop and may lose messages.
 
 Run cron beater:
 ```python
@@ -75,6 +88,8 @@ beater.run()
 python exb.py 
 INFO:oxalis:Beat task: <Task(hello_task)> at <*/1 * * * *> ...
 ```
+
+Cron expressions are evaluated in **UTC**, not in the local time zone: `0 9 * * *` runs at 18:00 in Tokyo.
 
 ## TaskCodec
 
@@ -107,7 +122,7 @@ oxalis = Oxalis(Redis(host=os.getenv("REDIS_HOST", "redis")), task_codec=MyTaskC
 
 ## Task pool
 
-Oxalis use one coroutine pool with concurrency limit and timeout limit to run all task
+Oxalis run tasks in coroutine pools. The `pool` parameter sets the default task timeout
 
 Custom pool:
 
@@ -116,10 +131,10 @@ from redis.asyncio.client import Redis
 from oxalis.redis import Oxalis
 from oxalis.pool import Pool
 
-oxalis = Oxalis(Redis(host=os.getenv("REDIS_HOST", "redis")), pool=Pool(concurrency=10, timeout=60))
+oxalis = Oxalis(Redis(host=os.getenv("REDIS_HOST", "redis")), pool=Pool(timeout=60))
 ```
 
-* For Redis task, the `queue` will be blocked util `pool` is not fully loaded
+* For Redis task, concurrency is limited by the queue's `consumer_count`, `pool`'s concurrency has no effect
 * For AMQP task, oxalis use AMQP's QOS to limit worker concurrency(`pool`'s concurrency will be -1 which means the pool's concurrency will not be limited)
 * `asyncio.TimeoutError` will be raised if one task is timeout
 * Every worker process has owned limited pool
@@ -128,7 +143,7 @@ oxalis = Oxalis(Redis(host=os.getenv("REDIS_HOST", "redis")), pool=Pool(concurre
 Specified one task timeout limit:
 ```python
 @oxalis.register(queue=custom_queue, timeout=10)
-def custom_task():
+async def custom_task():
     print("Hello oxalis")
 ```
 
@@ -137,12 +152,12 @@ def custom_task():
 Oxalis defined some hook API for inherited subclass:
 ```python
 class MyOxalis(Oxalis):
-    def on_worker_init():
+    def on_worker_init(self):
         # will be called before worker started
         pass
 
-    def on_worker_close():
-        # will be called after worker started
+    def on_worker_close(self):
+        # will be called after worker closed
         pass
 ```
 
@@ -192,17 +207,20 @@ def bus_task():
 
 ### Concurrency limit
 
-Oxalis using coroutine pool's concurrency limit way, we can set different concurrency limit with specified pool for one task:
+Every queue has its own limit per worker process, set by `consumer_count` (default 3). To limit one task, give it its own queue:
 
 ```python
-@oxalis.register(pool=Pool(concurrency=1))
-def custom_task():
+@oxalis.register(queue=Queue("serial", consumer_count=1))
+async def custom_task():
     print("Hello oxalis")
 ```
 
 ### Delayed task
 
 Support by redis [zset](https://redis.com/ebook/part-2-core-concepts/chapter-6-application-components-in-redis/6-4-task-queues/6-4-2-delayed-tasks/)
+
+Apps can share a delay queue. A delayed message whose task is unknown to a worker stays in the queue for other apps,
+so delete such messages by hand (`ZREM`) after removing a task for good.
 
 ##  AMQP Backend Detail
 
@@ -216,7 +234,6 @@ import asyncio
 import logging
 import time
 
-from aio_pika import RobustConnection
 from oxalis.amqp import Exchange, ExchangeType, Oxalis, Pool, Queue
 
 e = Exchange("test")
@@ -225,7 +242,7 @@ e2 = Exchange("testfanout", type=ExchangeType.FANOUT)
 q2 = Queue("testfanout", durable=False)
 
 
-oxalis = Oxalis(RobustConnection("amqp://root:letmein@rabbitmq:5672/"))
+oxalis = Oxalis("amqp://root:letmein@rabbitmq:5672/")
 oxalis.register_binding(q, e, "test")
 oxalis.register_binding(q2, e2, "")
 oxalis.register_queues([q, q2])
@@ -244,6 +261,7 @@ async def task2():
 
 ```
 
+* An `aio_pika.RobustConnection` is accepted instead of the url. On Python 3.14 it can only be created inside a running event loop
 * For producer, task `oxalis.register`  defined one task message will send to which exchange(by routing key)
 * For consumer, `register_queues` defined which queues oxalis will listened
 * Task routing defined by bindings
@@ -254,7 +272,7 @@ Oxalis use AMQP's QOS to limit worker concurrency(Task's `ack_later` should be t
 
 Custom queue QOS:
 ```python
-oxalis = Oxalis(RobustConnection("amqp://root:letmein@rabbitmq:5672/"), default_queue=Queue("custom",consumer_prefetch_count=10))
+oxalis = Oxalis("amqp://root:letmein@rabbitmq:5672/", default_queue=Queue("custom",consumer_prefetch_count=10))
 ...
 fanout_queue = Queue("testfanout", durable=False, consumer_prefetch_count=3)
 oxalis.register_queues([fanout_queue])
@@ -279,6 +297,19 @@ async def task2():
     print("hello oxalis")
 ```
 
+* A failed task's message is rejected without requeue by default
+* `reject=False` needs `ack_always=True` or `ack_later=False`
+* A message that can't be decoded is rejected without requeue, one for an unknown task is requeued once. Configure a dead letter exchange to keep them
+
 ### Delayed task
 
 Support by RabbitMq's [plugin](https://blog.rabbitmq.com/posts/2015/04/scheduling-messages-with-rabbitmq)
+
+## Development
+
+```shell
+docker compose -f docker-compose.test.yml up -d --wait redis rabbitmq kafka
+make test
+```
+
+`REDIS_URL`, `AMQP_URL` and `KAFKA_URL` point the tests to other brokers. The Redis database is flushed.

@@ -8,7 +8,7 @@ import aio_pika
 from .base import PARAM, RT
 from .base import Oxalis as _Oxalis
 from .base import Task as _Task
-from .base import TaskCodec, logger
+from .base import TaskCodec, TaskNotFoundError, logger
 from .pool import Pool
 
 TASK_TV = tp.TypeVar("TASK_TV", bound="Task")
@@ -40,7 +40,7 @@ class Exchange(aio_pika.Exchange):
         self.default_routing_key = default_routing_key
 
     def set_channel(self, channel: aio_pika.abc.AbstractChannel):
-        self.channel = channel.channel
+        self.channel = channel
 
 
 class Queue(aio_pika.Queue):
@@ -71,7 +71,7 @@ class Queue(aio_pika.Queue):
         self.global_ = global_
 
     def set_channel(self, channel: aio_pika.abc.AbstractChannel):
-        self.channel = channel.channel
+        self.channel = channel
 
 
 class Task(_Task[PARAM, RT]):
@@ -105,44 +105,50 @@ class Task(_Task[PARAM, RT]):
             raise ValueError("'ack_always=True' must get alone with 'ack_later=True'")
         if self.reject_requeue and not self.reject:
             raise ValueError("'reject_queue=True' need 'reject=True'")
+        if self.ack_later and not self.reject and not self.ack_always:
+            raise ValueError(
+                "'reject=False' need 'ack_always=True' or 'ack_later=False', "
+                "otherwise the message of a failed task is never settled"
+            )
 
     def config(
         self: TASK_TV, priority: int | None = None, **headers: tp.Any
     ) -> TASK_TV:
-        self.priority = priority
-        self.headers = headers
-        return self
-
-    def clean_config(self) -> None:
-        self.priority = None
-        self.headers = {}
+        task = super().config()
+        task.priority = priority
+        task.headers = headers
+        return task
 
 
 class Oxalis(_Oxalis[Task]):
     def __init__(
         self,
-        connection: aio_pika.Connection,
+        connection: tp.Union[aio_pika.abc.AbstractConnection, str],
         task_cls: tp.Type[Task] = Task,
         task_codec: TaskCodec = TaskCodec(),
-        pool: Pool = Pool(name="default", concurrency=-1),
+        pool: tp.Optional[Pool] = None,
         timeout: float = 5.0,
         worker_num: int = 0,
         test: bool = False,
-        default_exchange=Exchange("default", default_routing_key="default"),
-        default_queue=Queue("default"),
+        default_exchange: tp.Optional[Exchange] = None,
+        default_queue: tp.Optional[Queue] = None,
         default_routing_key="",
     ) -> None:
         super().__init__(
             task_cls=task_cls,
             task_codec=task_codec,
-            pool=pool,
+            pool=pool or Pool(name="default", concurrency=-1),
             timeout=timeout,
             worker_num=worker_num,
             test=test,
         )
-        self.connection = connection
-        self.default_exchange = default_exchange
-        self.default_queue = default_queue
+        # An aio-pika connection needs an event loop when it is created, a url doesn't
+        self._url = connection if isinstance(connection, str) else None
+        self.connection: tp.Any = None if self._url else connection
+        self.default_exchange = default_exchange or Exchange(
+            "default", default_routing_key="default"
+        )
+        self.default_queue = default_queue or Queue("default")
         if default_routing_key:
             self.default_exchange.default_routing_key = default_routing_key
         self.queues: tp.List[Queue] = [self.default_queue]
@@ -169,9 +175,12 @@ class Oxalis(_Oxalis[Task]):
         return self.channels[0]
 
     async def connect(self):
-        self.connection = self.connection.__class__(
-            self.connection.url, **self.connection.kwargs
-        )
+        if self._url:
+            self.connection = aio_pika.RobustConnection(self._url)  # type: ignore
+        else:
+            self.connection = self.connection.__class__(
+                self.connection.url, **self.connection.kwargs
+            )
         await self.connection.connect(timeout=self.timeout)
         channel = self.connection.channel()
         await channel.initialize(timeout=self.timeout)
@@ -295,9 +304,17 @@ class Oxalis(_Oxalis[Task]):
             await message.ack()
 
     async def load_and_execute_task(self, content: bytes, *args):
+        message: aio_pika.abc.AbstractIncomingMessage = args[0]
         try:
-            message = args[0]
             task, task_args, task_kwargs = self.load_task(content)
+        except Exception as e:
+            # Requeueing a bad message forever makes a hot loop. An unknown task gets
+            # one more chance, as another worker may know it during a rolling update.
+            requeue = isinstance(e, TaskNotFoundError) and not message.redelivered
+            await message.reject(requeue=requeue)
+            logger.warning(f"message not consumed, rejected it with {requeue=}")
+            raise e from None
+        try:
             if self.pool.running:
                 self.pool.spawn(
                     self.exec_task(task, message, *task_args, **task_kwargs),

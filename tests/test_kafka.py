@@ -1,19 +1,38 @@
 import asyncio
-import os
 import time
 
+import aiokafka
 import pytest
+from aiokafka.admin import AIOKafkaAdminClient, NewTopic
 
 from oxalis.kafka import Oxalis, Topic
 
+from .conftest import KAFKA_URL
+
+
+@pytest.fixture
+async def broker():
+    """A fresh broker needs a while to create topics and its group coordinator"""
+    admin = AIOKafkaAdminClient(bootstrap_servers=KAFKA_URL)
+    await admin.start()
+    try:
+        missing = {"test1", "test2"} - set(await admin.list_topics())
+        if missing:
+            await admin.create_topics([NewTopic(name, 1, 1) for name in missing])
+    finally:
+        await admin.close()
+    consumer = aiokafka.AIOKafkaConsumer(
+        "test1", bootstrap_servers=KAFKA_URL, group_id="warmup"
+    )
+    await asyncio.wait_for(consumer.start(), 60)
+    await consumer.stop()
+
 
 @pytest.mark.asyncio
-async def test_kafka():
+async def test_kafka(broker):
     topic = Topic(name="test1", consumer_count=1)
     topic2 = Topic(name="test2", pause=True, enable_auto_commit=False, consumer_count=1)
-    app = Oxalis(
-        f"{os.getenv('KAFKA_HOST', 'kafka')}:9092", default_topic=topic, timeout=1
-    )
+    app = Oxalis(KAFKA_URL, default_topic=topic, timeout=1)
     await app.connect()
     x = 1
     y = 1
