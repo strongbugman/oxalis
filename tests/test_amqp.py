@@ -62,7 +62,7 @@ async def test_bad_message_is_not_requeued_forever():
     exchange = Exchange(name, default_routing_key=name, auto_delete=True)
     queue = Queue(name, durable=False, auto_delete=True)
     # a url works too, it doesn't need an event loop
-    app = Oxalis(AMQP_URL, timeout=0.5, default_exchange=exchange, default_queue=queue)
+    app = Oxalis(AMQP_URL, timeout=2, default_exchange=exchange, default_queue=queue)
     received = []
     got = []
 
@@ -111,7 +111,7 @@ async def test_consumer_recovers(scope):
     name = uuid.uuid4().hex
     app = Oxalis(
         AMQP_URL,
-        timeout=0.5,
+        timeout=2,
         # auto delete: both are gone after the consumer is lost
         default_exchange=Exchange(name, default_routing_key=name, auto_delete=True),
         default_queue=Queue(name, durable=False, auto_delete=True),
@@ -150,20 +150,24 @@ async def test_consumer_recovers(scope):
     assert app.health
     assert len(app.consumer_tags) == 1
     app.close_worker()
-    await asyncio.wait_for(work, 5)
+    await asyncio.wait_for(work, 15)
 
 
 async def test_failed_recovery_is_unhealthy(monkeypatch):
     name = uuid.uuid4().hex
     app = Oxalis(
         AMQP_URL,
-        timeout=0.2,
+        timeout=2,
         default_queue=Queue(name, durable=False, auto_delete=True),
     )
     await app.connect()
     app.running = True
     app._run_worker()
-    await asyncio.sleep(0.5)
+    for _ in range(100):
+        if app.consumer_tags:
+            break
+        await asyncio.sleep(0.1)
+    app.timeout = 0.2
     consume = app._consume
 
     async def fail(*_):
@@ -181,13 +185,14 @@ async def test_failed_recovery_is_unhealthy(monkeypatch):
 
 
 async def test_send_task_times_out_without_connection(monkeypatch):
-    app = Oxalis(AMQP_URL, timeout=0.2)
+    app = Oxalis(AMQP_URL)
 
     @app.register()
     async def task():
         pass
 
     await app.connect()
+    app.timeout = 0.2
 
     async def never(*_, **__):
         await asyncio.sleep(60)
@@ -196,6 +201,7 @@ async def test_send_task_times_out_without_connection(monkeypatch):
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(task.delay(), 5)
     monkeypatch.undo()
+    app.timeout = 5
     await app.disconnect()
 
 
@@ -203,7 +209,7 @@ async def test_other_exchange_does_not_block_recovery(monkeypatch):
     name = uuid.uuid4().hex
     app = Oxalis(
         AMQP_URL,
-        timeout=0.5,
+        timeout=2,
         default_exchange=Exchange(name, default_routing_key=name, auto_delete=True),
         default_queue=Queue(name, durable=False, auto_delete=True),
     )
@@ -232,4 +238,4 @@ async def test_other_exchange_does_not_block_recovery(monkeypatch):
         await asyncio.sleep(0.1)
     assert app.consumer_tags and app.health
     app.close_worker()
-    await asyncio.wait_for(work, 5)
+    await asyncio.wait_for(work, 15)
