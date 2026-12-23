@@ -163,6 +163,8 @@ class Oxalis(_Oxalis[Task]):
         self.routing_keys: tp.Dict[str, str] = {}
         self.channels: tp.List[aio_pika.abc.AbstractChannel] = []
         self.consumer_tags: tp.Dict[aio_pika.queue.ConsumerTag, Queue] = {}
+        self._broken_queues: tp.Set[str] = set()
+        self._recoveries: tp.Dict[str, asyncio.Future] = {}
         if self.pool.concurrency >= 0:
             raise ValueError(
                 "pool concurrency config must be zero, task concurrency can be configured by Queue's Qos"
@@ -191,8 +193,14 @@ class Oxalis(_Oxalis[Task]):
             await self.bind(q, e, k)
 
     async def wait_close(self):
+        for recovery in self._recoveries.values():
+            recovery.cancel()
         for tag, queue in self.consumer_tags.items():
-            await queue.cancel(tag, timeout=self.timeout)
+            try:
+                # Without a connection it would wait for a reconnect
+                await asyncio.wait_for(queue.cancel(tag), self.timeout)
+            except Exception as e:
+                logger.warning(f"Cancel consumer of {queue} failed: {e!r}")
         await super().wait_close()
 
     async def disconnect(self):
@@ -335,18 +343,74 @@ class Oxalis(_Oxalis[Task]):
             self.consuming_count -= 1
 
     async def _receive_message(self, queue: Queue):
-        channel = self.connection.channel()
-        self.channels.append(channel)
-        await channel.initialize()
-        await channel.set_qos(
-            prefetch_count=queue.consumer_prefetch_count,
-            prefetch_size=queue.consumer_prefetch_size,
-            global_=queue.global_,
-            timeout=self.timeout,
-        )
+        try:
+            channel: tp.Any = self.connection.channel()
+            self.channels.append(channel)
+            await channel.initialize()
+            # Only robust channels reopen. They restore their Qos, but not our consumer
+            if hasattr(channel, "reopen_callbacks"):
+                channel.reopen_callbacks.add(
+                    lambda *_: self._on_channel_reopen(channel, queue)
+                )
+            await channel.set_qos(
+                prefetch_count=queue.consumer_prefetch_count,
+                prefetch_size=queue.consumer_prefetch_size,
+                global_=queue.global_,
+                timeout=self.timeout,
+            )
+            await self._consume(channel, queue)
+        except Exception:
+            self._set_queue_health(queue, False)
+            raise
+
+    async def _consume(self, channel: aio_pika.abc.AbstractChannel, queue: Queue):
         queue.set_channel(channel)
-        tag = await queue.consume(self._on_message)
+        tag = await queue.consume(self._on_message, timeout=self.timeout)
         self.consumer_tags[tag] = queue
+
+    def _set_queue_health(self, queue: Queue, health: bool):
+        if health:
+            self._broken_queues.discard(queue.name)
+        else:
+            self._broken_queues.add(queue.name)
+        self.health = not self._broken_queues
+
+    def _on_channel_reopen(self, channel: tp.Any, queue: Queue) -> None:
+        # The channel is not usable until its callbacks return, so recover in a task
+        previous = self._recoveries.get(queue.name)
+        if previous:
+            previous.cancel()
+        self._recoveries[queue.name] = asyncio.ensure_future(
+            self._recover_consumer(channel, queue)
+        )
+
+    async def _recover_consumer(self, channel: tp.Any, queue: Queue):
+        for tag, q in list(self.consumer_tags.items()):
+            if q is queue:
+                del self.consumer_tags[tag]
+        while self.running:
+            # A failed attempt may close the channel and so start a new recovery,
+            # which has to wait too
+            if queue.name in self._broken_queues:
+                await asyncio.sleep(self.timeout)
+            try:
+                await tp.cast(tp.Any, self.channel).ready()
+                await channel.ready()
+                # Non durable ones are gone if the broker restarted
+                await self.declare([queue])
+                await self.declare(self.exchanges)
+                for q, e, k in self.bindings:
+                    if q.name == queue.name:
+                        await self.declare([e])
+                        await self.bind(queue, e, k)
+                await self._consume(channel, queue)
+            except Exception as e:
+                self._set_queue_health(queue, False)
+                logger.warning(f"Recover consumer of {queue} failed: {e!r}")
+            else:
+                self._set_queue_health(queue, True)
+                logger.info(f"Recovered consumer of {queue}")
+                return
 
     def _run_worker(self):
         """

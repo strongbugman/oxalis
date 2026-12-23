@@ -122,7 +122,7 @@ oxalis = Oxalis(Redis(host=os.getenv("REDIS_HOST", "redis")), task_codec=MyTaskC
 
 ## Task pool
 
-Oxalis run tasks in coroutine pools. The `pool` parameter sets the default task timeout
+The `pool` parameter limits how many tasks one worker process runs at the same time, and sets the default task timeout
 
 Custom pool:
 
@@ -131,10 +131,10 @@ from redis.asyncio.client import Redis
 from oxalis.redis import Oxalis
 from oxalis.pool import Pool
 
-oxalis = Oxalis(Redis(host=os.getenv("REDIS_HOST", "redis")), pool=Pool(timeout=60))
+oxalis = Oxalis(Redis(host=os.getenv("REDIS_HOST", "redis")), pool=Pool(concurrency=10, timeout=60))
 ```
 
-* For Redis task, concurrency is limited by the queue's `consumer_count`, `pool`'s concurrency has no effect
+* For Redis task, each queue is also limited by its `consumer_count`, the lower limit wins. Without a `pool` only `consumer_count` applies
 * For AMQP task, oxalis use AMQP's QOS to limit worker concurrency(`pool`'s concurrency will be -1 which means the pool's concurrency will not be limited)
 * `asyncio.TimeoutError` will be raised if one task is timeout
 * Every worker process has owned limited pool
@@ -207,13 +207,23 @@ def bus_task():
 
 ### Concurrency limit
 
-Every queue has its own limit per worker process, set by `consumer_count` (default 3). To limit one task, give it its own queue:
+All limits are per worker process, the lowest one wins:
 
 ```python
-@oxalis.register(queue=Queue("serial", consumer_count=1))
+# all tasks together
+oxalis = Oxalis(client, pool=Pool(concurrency=10))
+
+# all tasks of one queue, default is 3
+custom_queue = Queue("custom", consumer_count=5)
+
+# one task, its pool replaces the app's pool
+@oxalis.register(queue=custom_queue, pool=Pool(concurrency=1))
 async def custom_task():
     print("Hello oxalis")
 ```
+
+A received task which waits for its pool still occupies a place of its queue. Give a slow, limited task its own queue
+to not block others.
 
 ### Delayed task
 
@@ -300,6 +310,12 @@ async def task2():
 * A failed task's message is rejected without requeue by default
 * `reject=False` needs `ack_always=True` or `ack_later=False`
 * A message that can't be decoded is rejected without requeue, one for an unknown task is requeued once. Configure a dead letter exchange to keep them
+
+### Reconnect
+
+With a url or `RobustConnection`, a worker reconnects, declares its queues and exchanges again and resumes consuming.
+Tasks which were running when the connection was lost are delivered again, so they should be idempotent.
+`task.delay()` raises an exception while there is no connection.
 
 ### Delayed task
 

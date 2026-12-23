@@ -104,3 +104,77 @@ async def test_apps_do_not_share_defaults():
     assert b.default_exchange.default_routing_key == "default"
     await a.pool.wait_close()
     assert b.pool.running
+
+
+@pytest.mark.parametrize("scope", ["connection", "channel"])
+async def test_consumer_recovers(scope):
+    name = uuid.uuid4().hex
+    app = Oxalis(
+        AMQP_URL,
+        timeout=0.5,
+        # auto delete: both are gone after the consumer is lost
+        default_exchange=Exchange(name, default_routing_key=name, auto_delete=True),
+        default_queue=Queue(name, durable=False, auto_delete=True),
+    )
+    got = []
+
+    @app.register()
+    async def task(i):
+        got.append(i)
+
+    async def wait_for_consumer():
+        for _ in range(150):
+            if app.consumer_tags:
+                return
+            await asyncio.sleep(0.1)
+        raise AssertionError("no consumer")
+
+    await app.connect()
+    app.running = True
+    app._run_worker()
+    work = asyncio.ensure_future(app.work())
+    await wait_for_consumer()
+    for i in range(2):  # it must recover more than once
+        await task.delay(i)
+        await asyncio.sleep(0.3)
+        app.consumer_tags.clear()
+        if scope == "connection":
+            await app.connection.transport.connection.close(ConnectionError("drop"))
+        else:
+            channel = await app.channels[1].get_underlay_channel()
+            await channel.close(ConnectionError("drop"))
+        await wait_for_consumer()
+    await task.delay(2)
+    await asyncio.sleep(0.3)
+    assert got == [0, 1, 2]
+    assert app.health
+    assert len(app.consumer_tags) == 1
+    app.close_worker()
+    await asyncio.wait_for(work, 5)
+
+
+async def test_failed_recovery_is_unhealthy(monkeypatch):
+    name = uuid.uuid4().hex
+    app = Oxalis(
+        AMQP_URL,
+        timeout=0.2,
+        default_queue=Queue(name, durable=False, auto_delete=True),
+    )
+    await app.connect()
+    app.running = True
+    app._run_worker()
+    await asyncio.sleep(0.5)
+    consume = app._consume
+
+    async def fail(*_):
+        raise RuntimeError("no")
+
+    monkeypatch.setattr(app, "_consume", fail)
+    app._on_channel_reopen(app.channels[1], app.default_queue)
+    await asyncio.sleep(0.5)
+    assert not app.health
+    monkeypatch.setattr(app, "_consume", consume)
+    await asyncio.sleep(0.5)
+    assert app.health
+    app.close_worker()
+    await app.work()

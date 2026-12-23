@@ -40,6 +40,9 @@ def ensure_event_loop() -> asyncio.AbstractEventLoop:
 
 
 class Task(tp.Generic[PARAM, RT]):
+    # Limits this task instead of the app's default pool
+    pool: tp.Optional[Pool] = None
+
     def __init__(
         self,
         oxalis: Oxalis,
@@ -261,10 +264,12 @@ class Oxalis(abc.ABC, tp.Generic[TASK_TV]):
 
     async def load_and_execute_task(self, content: bytes, *_):
         task, task_args, task_kwargs = self.load_task(content)
-        await asyncio.wait_for(
-            self.exec_task(task, *_, *task_args, **task_kwargs),
-            timeout=self.pool.timeout if task.timeout == -1 else task.timeout,
-        )
+        pool = task.pool or self.pool
+        async with pool.slot():  # waiting for a slot doesn't count as task time
+            await asyncio.wait_for(
+                self.exec_task(task, *_, *task_args, **task_kwargs),
+                timeout=pool.timeout if task.timeout == -1 else task.timeout,
+            )
 
     async def on_message_receive(self, content: bytes, *_):
         """should not raise exception"""

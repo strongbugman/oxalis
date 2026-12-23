@@ -84,7 +84,7 @@ class Oxalis(_Oxalis[Task]):
         super().__init__(
             task_cls=task_cls,
             task_codec=task_codec,
-            pool=pool or Pool(name="default", concurrency=10),
+            pool=pool or Pool(name="default", concurrency=-1),
             timeout=timeout,
             worker_num=worker_num,
             test=test,
@@ -125,6 +125,7 @@ class Oxalis(_Oxalis[Task]):
         task_name: str = "",
         timeout: float = -1,
         queue: tp.Optional[Queue] = None,
+        pool: tp.Optional[Pool] = None,
         **_,
     ) -> tp.Callable[
         [tp.Callable[PARAM, tp.Union[tp.Awaitable[RT], RT]]], Task[PARAM, RT]
@@ -137,6 +138,7 @@ class Oxalis(_Oxalis[Task]):
                 name=task_name,
                 timeout=timeout,
             )
+            task.pool = pool
             self.register_task(task)
             return task
 

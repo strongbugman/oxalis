@@ -13,7 +13,9 @@
 - Redis: `Oxalis.pubsub` is removed, each `PubsubQueue` has its own connection.
 - Redis: delayed messages for unknown tasks stay in the delay queue. They were dropped.
 - Redis: delayed tasks need permission to run `EVAL`.
-- `Pool.done_queue` is removed.
+- `Pool.done_queue` is removed, `Pool(concurrency=0)` raises `ValueError`.
+- Redis and Kafka: the concurrency of a `pool` passed to `Oxalis` is respected, it was ignored. Note that
+  `Pool(timeout=60)` has a concurrency of 100. Without a `pool` there is no limit besides the queues' and topics' own.
 
 ### Fixed
 
@@ -24,6 +26,8 @@
 - Redis: the delay scheduler survives connection errors and moves messages atomically.
 - Redis: several `PubsubQueue`s in one app all receive messages.
 - Redis: a task timeout above 300 seconds is respected.
+- Redis: `register(pool=...)` limits the concurrency of a task, it was ignored.
+- AMQP: workers resume consuming after a connection or channel is lost, `health` is false while that fails.
 - Apps in one process no longer share the default pool, exchange and queue.
 - `Pool` no longer keeps every finished future.
 

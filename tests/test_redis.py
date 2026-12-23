@@ -185,3 +185,58 @@ async def test_task_timeout_can_exceed_pool_default(redis, monkeypatch):
     await limited.delay()
     await run_for(app, 1.5)
     assert done == ["slow"]
+
+
+@pytest.mark.parametrize("scope", ["app", "task"])
+async def test_pool_limits_concurrency(redis, scope):
+    pool = Pool(concurrency=2, timeout=0.5)
+    app = Oxalis(redis, timeout=0.2, pool=pool if scope == "app" else None)
+    running = {"a": 0, "b": 0}
+    peak = {"a": 0, "b": 0, "all": 0}
+    done = []
+
+    def add(name):
+        @app.register(
+            task_name=name,
+            queue=Queue(name, consumer_count=5),
+            pool=pool if scope == "task" and name == "a" else None,
+        )
+        async def task():
+            running[name] += 1
+            peak[name] = max(peak[name], running[name])
+            peak["all"] = max(peak["all"], sum(running.values()))
+            await asyncio.sleep(0.2)
+            running[name] -= 1
+            done.append(name)
+
+        return task
+
+    for task in (add("a"), add("b")):
+        for _ in range(5):
+            await task.delay()
+    # Close early: received tasks still waiting for a slot must not get lost, and
+    # the time they waited (longer than the timeout) must not count
+    await run_for(app, 0.1)
+    assert sorted(done) == ["a"] * 5 + ["b"] * 5
+    if scope == "app":
+        assert peak["all"] == 2
+    else:
+        assert (peak["a"], peak["b"]) == (2, 5)
+
+
+async def test_default_pool_does_not_limit_queues(redis):
+    app = Oxalis(redis, timeout=0.2)
+    running = peak = 0
+
+    @app.register(queue=Queue("wide", consumer_count=20))
+    async def task():
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.3)
+        running -= 1
+
+    for _ in range(20):
+        await task.delay()
+    await run_for(app, 0.2)
+    assert peak == 20

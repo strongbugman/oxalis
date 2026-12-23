@@ -1,7 +1,8 @@
 import asyncio
+import contextlib
 import logging
 import typing as tp
-from asyncio.queues import Queue, QueueEmpty
+from asyncio.queues import Queue
 
 logger = logging.getLogger("oxalis_pool")
 
@@ -16,6 +17,8 @@ class Pool:
     ):
         self.name = name
         self.concurrency = limit or concurrency
+        if not self.concurrency:
+            raise ValueError("concurrency can't be 0, use -1 for no limit")
         self.timeout = timeout
         self.pending_queue: Queue[tp.Tuple[tp.Awaitable, float | None]] = Queue()
         self._done_event = asyncio.Event()
@@ -32,7 +35,7 @@ class Pool:
         if not self.running:
             raise RuntimeError("This pool has been closed")
 
-        if self.concurrency < 0 or self.running_count < self.concurrency:
+        if self.has_slot:
             return self._ensure_future(coroutine, timeout=timeout)
         elif pending:
             self.pending_queue.put_nowait((coroutine, timeout))
@@ -63,6 +66,24 @@ class Pool:
             else:
                 await self._wait_any_done()
         return None
+
+    @property
+    def has_slot(self) -> bool:
+        return self.concurrency < 0 or self.running_count < self.concurrency
+
+    @contextlib.asynccontextmanager
+    async def slot(self) -> tp.AsyncIterator[None]:
+        """
+        Run the caller's own code within the concurrency limit. A closed pool still
+        gives slots, so work that was accepted before closing can finish.
+        """
+        while not self.has_slot:
+            await self._wait_any_done()
+        self.running_count += 1
+        try:
+            yield
+        finally:
+            self._release_slot()
 
     @property
     def done(self) -> bool:
@@ -106,13 +127,12 @@ class Pool:
                 logger.exception(e)
 
     def on_future_done(self, f: asyncio.Future):
+        self.futures.remove(f)
+        self.check_future(f)
+        self._release_slot()
+
+    def _release_slot(self):
         self.running_count -= 1
         self._done_event.set()
-        self.check_future(f)
-        self.futures.remove(f)
-        try:
-            if self.concurrency == -1 or self.running_count < self.concurrency:
-                next, timeout = self.pending_queue.get_nowait()
-                self._ensure_future(next, timeout)
-        except QueueEmpty:
-            pass
+        if self.has_slot and not self.pending_queue.empty():
+            self._ensure_future(*self.pending_queue.get_nowait())
