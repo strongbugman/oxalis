@@ -229,7 +229,8 @@ to not block others.
 
 Support by redis [zset](https://redis.com/ebook/part-2-core-concepts/chapter-6-application-components-in-redis/6-4-task-queues/6-4-2-delayed-tasks/)
 
-Apps can share a delay queue. A delayed message whose task is unknown to a worker stays in the queue for other apps,
+Apps can share a delay queue only if their task names are unique, otherwise one app takes the tasks of the other.
+Set a different `delay_queue_name` if you can't guarantee that. A delayed message whose task is unknown to a worker stays in the queue for other apps,
 so delete such messages by hand (`ZREM`) after removing a task for good.
 
 ##  AMQP Backend Detail
@@ -309,13 +310,15 @@ async def task2():
 
 * A failed task's message is rejected without requeue by default
 * `reject=False` needs `ack_always=True` or `ack_later=False`
-* A message that can't be decoded is rejected without requeue, one for an unknown task is requeued once. Configure a dead letter exchange to keep them
+* A message that can't be decoded is rejected without requeue, one for an unknown task is requeued once (not at all if it was already redelivered for another reason). Configure a dead letter exchange to keep them
 
 ### Reconnect
 
 With a url or `RobustConnection`, a worker reconnects, declares its queues and exchanges again and resumes consuming.
 Tasks which were running when the connection was lost are delivered again, so they should be idempotent.
-`task.delay()` raises an exception while there is no connection.
+`task.delay()` raises an exception, after `timeout` seconds at the latest, while there is no connection.
+This is for AMQP only: a Redis consumer stops after a connection error which the client's own retries didn't solve, and the
+worker no longer updates `HEARTBEAT_FILE_PATH`. Use that file as a liveness probe to restart the worker.
 
 ### Delayed task
 

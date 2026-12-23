@@ -195,7 +195,7 @@ class Oxalis(_Oxalis[Task]):
     async def wait_close(self):
         for recovery in self._recoveries.values():
             recovery.cancel()
-        for tag, queue in self.consumer_tags.items():
+        for tag, queue in list(self.consumer_tags.items()):
             try:
                 # Without a connection it would wait for a reconnect
                 await asyncio.wait_for(queue.cancel(tag), self.timeout)
@@ -217,15 +217,18 @@ class Oxalis(_Oxalis[Task]):
         if task.name not in self.tasks:
             raise ValueError(f"Task {task} not register")
         task.exchange.set_channel(self.channel)
-        await task.exchange.publish(
-            aio_pika.Message(
-                self.task_codec.encode(task, task_args, task_kwargs),
-                content_type="text/plain",
-                headers=task.headers,
-                priority=task.priority,
+        # publish()'s own timeout doesn't cover waiting for a reconnect
+        await asyncio.wait_for(
+            task.exchange.publish(
+                aio_pika.Message(
+                    self.task_codec.encode(task, task_args, task_kwargs),
+                    content_type="text/plain",
+                    headers=task.headers,
+                    priority=task.priority,
+                ),
+                routing_key=task.routing_key,
             ),
-            routing_key=task.routing_key,
-            timeout=self.timeout,
+            self.timeout,
         )
 
     def register(
@@ -398,7 +401,6 @@ class Oxalis(_Oxalis[Task]):
                 await channel.ready()
                 # Non durable ones are gone if the broker restarted
                 await self.declare([queue])
-                await self.declare(self.exchanges)
                 for q, e, k in self.bindings:
                     if q.name == queue.name:
                         await self.declare([e])
@@ -410,7 +412,13 @@ class Oxalis(_Oxalis[Task]):
             else:
                 self._set_queue_health(queue, True)
                 logger.info(f"Recovered consumer of {queue}")
-                return
+                break
+        # Not needed to consume this queue, so a failure must not stop it
+        for exchange in list(self.exchanges):
+            try:
+                await self.declare([exchange])
+            except Exception as e:
+                logger.warning(f"Declare {exchange} again failed: {e!r}")
 
     def _run_worker(self):
         """

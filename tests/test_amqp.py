@@ -178,3 +178,58 @@ async def test_failed_recovery_is_unhealthy(monkeypatch):
     assert app.health
     app.close_worker()
     await app.work()
+
+
+async def test_send_task_times_out_without_connection(monkeypatch):
+    app = Oxalis(AMQP_URL, timeout=0.2)
+
+    @app.register()
+    async def task():
+        pass
+
+    await app.connect()
+
+    async def never(*_, **__):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(app.channel, "get_underlay_channel", never)
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(task.delay(), 5)
+    monkeypatch.undo()
+    await app.disconnect()
+
+
+async def test_other_exchange_does_not_block_recovery(monkeypatch):
+    name = uuid.uuid4().hex
+    app = Oxalis(
+        AMQP_URL,
+        timeout=0.5,
+        default_exchange=Exchange(name, default_routing_key=name, auto_delete=True),
+        default_queue=Queue(name, durable=False, auto_delete=True),
+    )
+    app.register()(lambda: None)
+    other = Exchange(name + "-other")
+
+    async def fail(*_, **__):
+        raise RuntimeError("no permission")
+
+    await app.connect()
+    app.running = True
+    app._run_worker()
+    work = asyncio.ensure_future(app.work())
+    for _ in range(100):
+        if app.consumer_tags:
+            break
+        await asyncio.sleep(0.1)
+    monkeypatch.setattr(other, "declare", fail)
+    app.register_exchanges([other])
+    app.consumer_tags.clear()
+    channel = await app.channels[1].get_underlay_channel()
+    await channel.close(ConnectionError("drop"))
+    for _ in range(100):
+        if app.consumer_tags:
+            break
+        await asyncio.sleep(0.1)
+    assert app.consumer_tags and app.health
+    app.close_worker()
+    await asyncio.wait_for(work, 5)

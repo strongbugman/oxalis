@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0 (unreleased)
+## 0.7.0 (2026-12-23)
 
 ### Breaking
 
@@ -20,6 +20,7 @@
 ### Fixed
 
 - AMQP works with aio-pika 9.4 and later.
+- AMQP: `delay()` fails after `timeout` seconds without a connection.
 - Workers and the beater start on Python 3.14.
 - The master passes `SIGTERM` and `SIGINT` to its workers.
 - A second signal stops waiting workers at once.

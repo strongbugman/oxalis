@@ -4,7 +4,7 @@ services:
   redis:
     image: redis:8.2-alpine
     command: ["redis-server", "--save", "", "--appendonly", "no"]
-    ports: ["${REDIS_PORT:-6379}:6379"]
+    ports: ["127.0.0.1:${REDIS_PORT:-6379}:6379"]
     mem_limit: 256m
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -37,7 +37,7 @@ services:
       - -c
       - rabbitmq-plugins enable --offline rabbitmq_delayed_message_exchange && exec rabbitmq-server
     volumes: ["rabbitmq-plugins:/extra-plugins:ro"]
-    ports: ["${RABBITMQ_PORT:-5672}:5672"]
+    ports: ["127.0.0.1:${RABBITMQ_PORT:-5672}:5672"]
     mem_limit: 1g
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
@@ -61,7 +61,7 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_HEAP_OPTS: -Xmx512m -Xms256m
-    ports: ["${KAFKA_PORT:-9092}:9092"]
+    ports: ["127.0.0.1:${KAFKA_PORT:-9092}:9092"]
     mem_limit: 1g
     healthcheck:
       test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --list"]

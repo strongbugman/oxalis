@@ -1,11 +1,13 @@
 import asyncio
 import time
+import types
 
 import aiokafka
 import pytest
 from aiokafka.admin import AIOKafkaAdminClient, NewTopic
 
 from oxalis.kafka import Oxalis, Topic
+from oxalis.pool import Pool
 
 from .conftest import KAFKA_URL
 
@@ -90,3 +92,30 @@ async def test_kafka(broker):
 
     app.test = True
     assert await task.delay() is None
+
+
+async def test_force_close_cancels_batch_tasks():
+    app = Oxalis(KAFKA_URL, pool=Pool(concurrency=1))
+    started = []
+
+    @app.register()
+    async def task(i):
+        started.append(i)
+        await asyncio.sleep(60)
+
+    messages = [
+        types.SimpleNamespace(
+            value=app.task_codec.encode(task, (i,), {}),
+            offset=i,
+            topic="t",
+            partition=0,
+        )
+        for i in range(3)
+    ]
+    batches = Pool(concurrency=-1, timeout=None)
+    batches.spawn(app._batch_consume(app.default_topic, None, messages))
+    await asyncio.sleep(0.1)
+    batches.force_close()
+    await asyncio.wait_for(batches.wait_close(), 1)
+    await asyncio.wait_for(app.pool.wait_close(), 1)
+    assert len(started) == 1

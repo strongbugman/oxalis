@@ -19,11 +19,12 @@ TASK_TV = tp.TypeVar("TASK_TV", bound="Task")
 # lost on a connection error nor scheduled twice by concurrent workers.
 # KEYS: delay queue, target; ARGV: delayed member, RPUSH|PUBLISH, message
 MOVE_DELAYED_SCRIPT = """
-if redis.call('ZREM', KEYS[1], ARGV[1]) == 1 then
-    redis.call(ARGV[2], KEYS[2], ARGV[3])
-    return 1
+if not redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+    return 0
 end
-return 0
+-- A failed command isn't rolled back, so remove the message only after it's sent
+redis.call(ARGV[2], KEYS[2], ARGV[3])
+return redis.call('ZREM', KEYS[1], ARGV[1])
 """
 
 

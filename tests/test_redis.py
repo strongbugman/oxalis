@@ -240,3 +240,24 @@ async def test_default_pool_does_not_limit_queues(redis):
         await task.delay()
     await run_for(app, 0.2)
     assert peak == 20
+
+
+async def test_delayed_message_is_kept_if_target_fails(redis):
+    app = Oxalis(redis, timeout=0.2)
+    got = []
+
+    @app.register()
+    async def task():
+        got.append(1)
+
+    await redis.set(task.queue.name, "not a list")
+    await task.config(delay_timeout=0.01).delay()
+    await asyncio.sleep(0.05)
+    app.running = True
+    with pytest.raises(Exception, match="WRONGTYPE"):
+        await app._schedule_due_messages(100, 0.05)
+    assert await redis.zcard(app.delay_queue.name) == 1
+    await redis.delete(task.queue.name)
+    await app._schedule_due_messages(100, 0.05)
+    assert await redis.zcard(app.delay_queue.name) == 0
+    assert await redis.llen(task.queue.name) == 1

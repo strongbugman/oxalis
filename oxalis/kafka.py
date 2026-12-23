@@ -156,12 +156,25 @@ class Oxalis(_Oxalis[Task]):
     ):
         offsets = sorted([msg.offset for msg in messages])
         assert offsets
+        tasks = [asyncio.ensure_future(self._consume(message)) for message in messages]
+        try:
+            await self._commit_consumed(topic, consumer, offsets, tasks)
+        finally:
+            # Force close only cancels this batch, not the tasks it started
+            for task in tasks:
+                task.cancel()
+
+    async def _commit_consumed(
+        self,
+        topic: Topic,
+        consumer: aiokafka.AIOKafkaConsumer,
+        offsets: tp.List[int],
+        tasks: tp.Sequence[asyncio.Future],
+    ):
         consumed_offsets = set()
         committed_offsets: tp.Set[int] = set()
         offset_index = 0
-        for cor in asyncio.as_completed(
-            [self._consume(message) for message in messages]
-        ):
+        for cor in asyncio.as_completed(tasks):
             msg: aiokafka.ConsumerRecord = await cor
             consumed_offsets.add(msg.offset)
             # commit minimum consumed message offset
