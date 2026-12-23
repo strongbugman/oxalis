@@ -1,5 +1,6 @@
 import asyncio
 import time
+import uuid
 
 import pytest
 from redis.asyncio.client import Redis
@@ -254,10 +255,156 @@ async def test_delayed_message_is_kept_if_target_fails(redis):
     await task.config(delay_timeout=0.01).delay()
     await asyncio.sleep(0.05)
     app.running = True
-    with pytest.raises(Exception, match="WRONGTYPE"):
-        await app._schedule_due_messages(100, 0.05)
+    await app._schedule_due_messages(100, 0.05)
     assert await redis.zcard(app.delay_queue.name) == 1
     await redis.delete(task.queue.name)
     await app._schedule_due_messages(100, 0.05)
     assert await redis.zcard(app.delay_queue.name) == 0
     assert await redis.llen(task.queue.name) == 1
+
+
+class Proxy:
+    """A proxy to redis, to simulate an outage"""
+
+    def __init__(self):
+        kwargs = Redis.from_url(REDIS_URL).connection_pool.connection_kwargs
+        self.target = kwargs.get("host", "localhost"), kwargs.get("port", 6379)
+        self.port = 0
+        self.writers = set()
+
+    async def start(self):
+        self.server = await asyncio.start_server(self.serve, "127.0.0.1", self.port)
+        self.port = self.server.sockets[0].getsockname()[1]
+
+    def stop(self):
+        self.server.close()
+        for writer in self.writers:
+            writer.transport.abort()
+        self.writers.clear()
+
+    async def serve(self, reader, writer):
+        up_reader, up_writer = await asyncio.open_connection(*self.target)
+        self.writers |= {writer, up_writer}
+        await asyncio.gather(self.pipe(reader, up_writer), self.pipe(up_reader, writer))
+
+    async def pipe(self, reader, writer):
+        try:
+            while data := await reader.read(65536):
+                writer.write(data)
+                await writer.drain()
+        except OSError:
+            pass
+        finally:
+            writer.close()
+
+
+async def wait_for(condition, timeout=15):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition not met"
+        await asyncio.sleep(0.05)
+
+
+async def test_consumers_survive_outage(redis):
+    proxy = Proxy()
+    await proxy.start()
+    db = redis.connection_pool.connection_kwargs.get("db", 0)
+    app = Oxalis(Redis(host="127.0.0.1", port=proxy.port, db=db), timeout=0.3)
+    got = []
+
+    @app.register()
+    async def task(i):
+        got.append(i)
+
+    @app.register(queue=PubsubQueue("news"))
+    async def news(i):
+        got.append(i)
+
+    app.running = True
+    app._run_worker()
+    work = asyncio.ensure_future(app.work())
+    await task.delay("before")
+    await wait_for(lambda: got == ["before"])
+
+    proxy.stop()
+    await wait_for(lambda: not app.health)
+    # due during the outage, sent by an app with a working connection
+    sender = Oxalis(redis)
+    for t in (task, news):
+        sender.register(task_name=t.name, queue=t.queue)(lambda i: None)
+        await sender.tasks[t.name].config(delay_timeout=0.01).delay(t.name)
+    await proxy.start()
+
+    await wait_for(lambda: len(got) == 3)
+    assert set(got) == {"before", task.name, news.name}
+    await wait_for(lambda: app.health)
+    app.close_worker()
+    await asyncio.wait_for(work, 5)
+
+
+async def test_delayed_pubsub_message_waits_for_subscriber(redis):
+    app = Oxalis(redis, timeout=0.2)
+
+    @app.register(queue=PubsubQueue("nobody"))
+    async def task():
+        pass
+
+    await task.config(delay_timeout=0.01).delay()
+    await asyncio.sleep(0.02)
+    app.running = True
+    await app._schedule_due_messages(100, 0.05)
+    assert await redis.zcard(app.delay_queue.name) == 1
+    async with redis.pubsub() as pubsub:
+        await pubsub.subscribe(task.queue.name)
+        await pubsub.get_message(timeout=1)
+        await app._schedule_due_messages(100, 0.05)
+    assert await redis.zcard(app.delay_queue.name) == 0
+
+
+@pytest.mark.parametrize("same_score", [True, False])
+async def test_backlog_is_not_scanned_every_time(redis, monkeypatch, same_score):
+    app = Oxalis(redis, timeout=60)
+
+    @app.register()
+    async def mine():
+        pass
+
+    now = time.time()
+    await redis.zadd(
+        app.delay_queue.name,
+        {
+            uuid.uuid4().bytes + b'["other", [], {}]': now
+            - 100
+            - (0 if same_score else i)
+            for i in range(250)
+        },
+    )
+    fetched = 0
+    zrangebyscore = redis.zrangebyscore
+
+    async def spy(*args, **kwargs):
+        nonlocal fetched
+        page = await zrangebyscore(*args, **kwargs)
+        fetched += len(page)
+        return page
+
+    monkeypatch.setattr(redis, "zrangebyscore", spy)
+    app.running = True
+    await app._schedule_due_messages(100, 0.05)
+    assert 250 <= fetched <= 253  # each message once
+    fetched = 0
+    await mine.config(delay_timeout=0.01).delay()
+    await asyncio.sleep(0.02)
+    await app._schedule_due_messages(100, 0.05)
+    assert fetched == 1
+    assert await redis.llen(mine.queue.name) == 1
+    assert await redis.zcard(app.delay_queue.name) == 250
+
+
+async def test_blpop_ends_before_socket_timeout():
+    def timeout(**kwargs):
+        return Oxalis(Redis(**kwargs), timeout=5)._get_blpop_timeout()
+
+    assert timeout(socket_timeout=5) == 2.5
+    assert timeout(socket_timeout=60) == 5
+    assert timeout(socket_timeout=None) == 5

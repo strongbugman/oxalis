@@ -5,10 +5,9 @@ import typing as tp
 
 import aiokafka
 
-from .base import PARAM, RT
+from .base import PARAM, RT, TaskCodec, logger
 from .base import Oxalis as _Oxalis
 from .base import Task as _Task
-from .base import TaskCodec, logger
 from .pool import Pool
 
 TASK_TV = tp.TypeVar("TASK_TV", bound="Task")
@@ -72,9 +71,9 @@ class Oxalis(_Oxalis[Task]):
         worker_num: int = 0,
         test: bool = False,
         group="default_group",
-        default_topic=Topic("default_topic"),
+        default_topic: tp.Optional[Topic] = None,
         topics: tp.Sequence[Topic] = tuple(),
-        producer_kwargs: tp.Dict[str, tp.Any] = {},
+        producer_kwargs: tp.Optional[tp.Dict[str, tp.Any]] = None,
     ) -> None:
         super().__init__(
             task_cls,
@@ -85,11 +84,11 @@ class Oxalis(_Oxalis[Task]):
             test=test,
         )
         self.kafka_url = kafka_url
-        self.default_topic = default_topic
+        self.default_topic = default_topic or Topic("default_topic")
         self.group = group
         self.topics = set(topics)
         self.topics.add(self.default_topic)
-        self.producer_kwargs = producer_kwargs
+        self.producer_kwargs = producer_kwargs or {}
         self.producer: aiokafka.AIOKafkaProducer
         self.consumers: tp.List[aiokafka.AIOKafkaConsumer] = []
 
@@ -251,4 +250,4 @@ class Oxalis(_Oxalis[Task]):
     def _run_worker(self):
         for t in self.topics:
             for _ in range(t.consumer_count):
-                asyncio.ensure_future(self._start_consumer(t))
+                self._run_background(self._start_consumer(t))

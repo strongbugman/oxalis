@@ -73,7 +73,7 @@ asyncio.run(main())
 `config()` returns a configured copy of the task, the registered task itself is not changed.
 
 Stop the worker with `SIGTERM` or `SIGINT` to the master process: workers finish their running tasks first.
-A second signal (at least 1s later) forces them to stop and may lose messages.
+A second signal forces them to stop and may lose messages.
 
 Run cron beater:
 ```python
@@ -233,6 +233,14 @@ Apps can share a delay queue only if their task names are unique, otherwise one 
 Set a different `delay_queue_name` if you can't guarantee that. A delayed message whose task is unknown to a worker stays in the queue for other apps,
 so delete such messages by hand (`ZREM`) after removing a task for good.
 
+A delayed message for a `PubsubQueue` waits until there is a subscriber. Messages which can't be moved are checked again
+every `timeout` seconds or less often.
+
+### Reconnect
+
+Consumers retry every `timeout` seconds after a connection error. Meanwhile `health` is false and the worker doesn't update
+`HEARTBEAT_FILE_PATH`, which can be used as a liveness probe. A `PubsubQueue` misses messages published during the outage.
+
 ##  AMQP Backend Detail
 
 
@@ -317,8 +325,6 @@ async def task2():
 With a url or `RobustConnection`, a worker reconnects, declares its queues and exchanges again and resumes consuming.
 Tasks which were running when the connection was lost are delivered again, so they should be idempotent.
 `task.delay()` raises an exception, after `timeout` seconds at the latest, while there is no connection.
-This is for AMQP only: a Redis consumer stops after a connection error which the client's own retries didn't solve, and the
-worker no longer updates `HEARTBEAT_FILE_PATH`. Use that file as a liveness probe to restart the worker.
 
 ### Delayed task
 
@@ -337,9 +343,14 @@ consumer group skip tasks sent before its first worker started, use `"earliest"`
 
 ## Development
 
+Install [uv](https://docs.astral.sh/uv/) first.
+
 ```shell
-docker compose -f docker-compose.test.yml up -d --wait redis rabbitmq kafka
-make test
+make brokers   # start Redis, RabbitMQ and Kafka with docker compose
+make test      # lint, type check and tests
+make format    # fix lint errors and format the code
+make test-all  # run the tests on all supported Python versions
+make brokers-down
 ```
 
 `REDIS_URL`, `AMQP_URL` and `KAFKA_URL` point the tests to other brokers. The Redis database is flushed.

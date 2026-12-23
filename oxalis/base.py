@@ -106,11 +106,8 @@ class TaskCodec:
 
 
 class Oxalis(abc.ABC, tp.Generic[TASK_TV]):
-    # Close signals within this many seconds count as one: a worker can get the
-    # same request twice, from the process group and forwarded by the master.
-    CLOSE_SIGNAL_INTERVAL: tp.ClassVar[float] = 1.0
-    READY_FILE_PATH: tp.ClassVar[str] = "/tmp/oxalis_ready"
-    HEARTBEAT_FILE_PATH: tp.ClassVar[str] = "/tmp/oxalis_heartbeat"
+    READY_FILE_PATH: tp.ClassVar[str] = "/tmp/oxalis_ready"  # noqa: S108
+    HEARTBEAT_FILE_PATH: tp.ClassVar[str] = "/tmp/oxalis_heartbeat"  # noqa: S108
 
     def __init__(
         self,
@@ -129,7 +126,9 @@ class Oxalis(abc.ABC, tp.Generic[TASK_TV]):
         self.timeout = timeout
         self.test = test
         self._on_close_signal_count = 0
-        self._last_close_signal_ts = float("-inf")
+        # Close requests forwarded by the master, shared with its workers
+        self._forwarded_close_count: tp.Any = None
+        self._seen_forwarded_close_count = 0
         self._master_pid: tp.Optional[int] = None
         self._loop: tp.Optional[asyncio.AbstractEventLoop] = None
         self._workers: tp.List[tp.Any] = []
@@ -137,6 +136,8 @@ class Oxalis(abc.ABC, tp.Generic[TASK_TV]):
         self.is_worker = False
         self.consuming_count = 0
         self.health = True
+        self._broken_consumers: tp.Set[str] = set()
+        self._background_tasks: tp.Set[asyncio.Future] = set()
 
     def __repr__(self) -> str:
         return f"<{self.__class__.__name__}(pid-{os.getpid()})>"
@@ -175,6 +176,7 @@ class Oxalis(abc.ABC, tp.Generic[TASK_TV]):
         # Tasks and connections can't be pickled, so workers must be forked
         ctx = multiprocessing.get_context("fork")
         self._master_pid = os.getpid()
+        self._forwarded_close_count = ctx.RawValue("i", 0)
         self._workers = [
             ctx.Process(target=self.run_worker) for _ in range(self.worker_num)
         ]
@@ -234,6 +236,24 @@ class Oxalis(abc.ABC, tp.Generic[TASK_TV]):
             for p in self.pools:
                 p.force_close()
 
+    def _run_background(self, coroutine: tp.Coroutine) -> None:
+        # The event loop only keeps weak references
+        task = asyncio.ensure_future(coroutine)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._on_background_done)
+
+    def _on_background_done(self, task: asyncio.Future) -> None:
+        self._background_tasks.discard(task)
+        if not task.cancelled() and task.exception():
+            logger.error(f"{self} background task failed", exc_info=task.exception())
+
+    def _set_consumer_health(self, name: str, health: bool):
+        if health:
+            self._broken_consumers.discard(name)
+        else:
+            self._broken_consumers.add(name)
+        self.health = not self._broken_consumers
+
     def register_task(self, task: TASK_TV):
         if task.name in self.tasks:
             raise ValueError("double task, check task name")
@@ -282,16 +302,20 @@ class Oxalis(abc.ABC, tp.Generic[TASK_TV]):
         """Close self but wait pool, the master passes the signal to its workers"""
         if not self.is_worker:
             if self._master_pid == os.getpid():
+                self._forwarded_close_count.value += 1
                 for p in self._workers:
                     if p.is_alive():
                         os.kill(p.pid, signum)
             return
-        now = time.monotonic()
-        if now - self._last_close_signal_ts < self.CLOSE_SIGNAL_INTERVAL:
-            return
-        self._last_close_signal_ts = now
-        self._on_close_signal_count += 1
-        force = self._on_close_signal_count >= 2
+        # A signal to the process group arrives twice, directly and from the master, so
+        # count both ways separately
+        shared = self._forwarded_close_count
+        forwarded = shared.value if shared else 0
+        if forwarded > self._seen_forwarded_close_count:
+            self._seen_forwarded_close_count = forwarded
+        else:
+            self._on_close_signal_count += 1
+        force = max(self._on_close_signal_count, forwarded) >= 2
         if self._loop:
             # Called by a signal handler, which doesn't wake up a waiting loop
             self._loop.call_soon_threadsafe(self.close_worker, force)
