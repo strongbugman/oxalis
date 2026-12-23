@@ -48,6 +48,7 @@ async def test_kafka(broker):
     await app.connect()
     x = 1
     y = 1
+    task2_started = False
     end_ts = 0
 
     @app.register()
@@ -62,13 +63,17 @@ async def test_kafka(broker):
 
     @app.register(topic=topic2)
     async def task2():
-        nonlocal y, end_ts
+        nonlocal y, end_ts, task2_started
+        task2_started = True
         await asyncio.sleep(5)
         end_ts = time.time()
         y = 2
 
     async def close():
-        await asyncio.sleep(3)
+        # Joining the group takes a varying time. Close while task2 is still running
+        deadline = time.monotonic() + 30
+        while not (x == 2 and task2_started) and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
         app.close_worker()
 
     asyncio.ensure_future(close())

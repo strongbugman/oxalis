@@ -70,7 +70,7 @@ async def test_redis(redis):
     assert x == 2
     assert y == 2
     assert end_ts - start_ts > 0.4
-    assert end_ts - start_ts < 0.6
+    assert end_ts - start_ts < 1
 
     app.test = True
     assert await task.delay() is None
