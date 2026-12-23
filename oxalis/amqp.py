@@ -8,7 +8,7 @@ import aio_pika
 from .base import PARAM, RT
 from .base import Oxalis as _Oxalis
 from .base import Task as _Task
-from .base import TaskCodec, logger
+from .base import TaskCodec, TaskNotFoundError, logger
 from .pool import Pool
 
 TASK_TV = tp.TypeVar("TASK_TV", bound="Task")
@@ -40,7 +40,7 @@ class Exchange(aio_pika.Exchange):
         self.default_routing_key = default_routing_key
 
     def set_channel(self, channel: aio_pika.abc.AbstractChannel):
-        self.channel = channel.channel
+        self.channel = channel
 
 
 class Queue(aio_pika.Queue):
@@ -71,7 +71,7 @@ class Queue(aio_pika.Queue):
         self.global_ = global_
 
     def set_channel(self, channel: aio_pika.abc.AbstractChannel):
-        self.channel = channel.channel
+        self.channel = channel
 
 
 class Task(_Task[PARAM, RT]):
@@ -105,44 +105,50 @@ class Task(_Task[PARAM, RT]):
             raise ValueError("'ack_always=True' must get alone with 'ack_later=True'")
         if self.reject_requeue and not self.reject:
             raise ValueError("'reject_queue=True' need 'reject=True'")
+        if self.ack_later and not self.reject and not self.ack_always:
+            raise ValueError(
+                "'reject=False' need 'ack_always=True' or 'ack_later=False', "
+                "otherwise the message of a failed task is never settled"
+            )
 
     def config(
         self: TASK_TV, priority: int | None = None, **headers: tp.Any
     ) -> TASK_TV:
-        self.priority = priority
-        self.headers = headers
-        return self
-
-    def clean_config(self) -> None:
-        self.priority = None
-        self.headers = {}
+        task = super().config()
+        task.priority = priority
+        task.headers = headers
+        return task
 
 
 class Oxalis(_Oxalis[Task]):
     def __init__(
         self,
-        connection: aio_pika.Connection,
+        connection: tp.Union[aio_pika.abc.AbstractConnection, str],
         task_cls: tp.Type[Task] = Task,
         task_codec: TaskCodec = TaskCodec(),
-        pool: Pool = Pool(name="default", concurrency=-1),
+        pool: tp.Optional[Pool] = None,
         timeout: float = 5.0,
         worker_num: int = 0,
         test: bool = False,
-        default_exchange=Exchange("default", default_routing_key="default"),
-        default_queue=Queue("default"),
+        default_exchange: tp.Optional[Exchange] = None,
+        default_queue: tp.Optional[Queue] = None,
         default_routing_key="",
     ) -> None:
         super().__init__(
             task_cls=task_cls,
             task_codec=task_codec,
-            pool=pool,
+            pool=pool or Pool(name="default", concurrency=-1),
             timeout=timeout,
             worker_num=worker_num,
             test=test,
         )
-        self.connection = connection
-        self.default_exchange = default_exchange
-        self.default_queue = default_queue
+        # An aio-pika connection needs an event loop when it is created, a url doesn't
+        self._url = connection if isinstance(connection, str) else None
+        self.connection: tp.Any = None if self._url else connection
+        self.default_exchange = default_exchange or Exchange(
+            "default", default_routing_key="default"
+        )
+        self.default_queue = default_queue or Queue("default")
         if default_routing_key:
             self.default_exchange.default_routing_key = default_routing_key
         self.queues: tp.List[Queue] = [self.default_queue]
@@ -157,6 +163,8 @@ class Oxalis(_Oxalis[Task]):
         self.routing_keys: tp.Dict[str, str] = {}
         self.channels: tp.List[aio_pika.abc.AbstractChannel] = []
         self.consumer_tags: tp.Dict[aio_pika.queue.ConsumerTag, Queue] = {}
+        self._broken_queues: tp.Set[str] = set()
+        self._recoveries: tp.Dict[str, asyncio.Future] = {}
         if self.pool.concurrency >= 0:
             raise ValueError(
                 "pool concurrency config must be zero, task concurrency can be configured by Queue's Qos"
@@ -169,9 +177,12 @@ class Oxalis(_Oxalis[Task]):
         return self.channels[0]
 
     async def connect(self):
-        self.connection = self.connection.__class__(
-            self.connection.url, **self.connection.kwargs
-        )
+        if self._url:
+            self.connection = aio_pika.RobustConnection(self._url)  # type: ignore
+        else:
+            self.connection = self.connection.__class__(
+                self.connection.url, **self.connection.kwargs
+            )
         await self.connection.connect(timeout=self.timeout)
         channel = self.connection.channel()
         await channel.initialize(timeout=self.timeout)
@@ -182,8 +193,14 @@ class Oxalis(_Oxalis[Task]):
             await self.bind(q, e, k)
 
     async def wait_close(self):
-        for tag, queue in self.consumer_tags.items():
-            await queue.cancel(tag, timeout=self.timeout)
+        for recovery in self._recoveries.values():
+            recovery.cancel()
+        for tag, queue in list(self.consumer_tags.items()):
+            try:
+                # Without a connection it would wait for a reconnect
+                await asyncio.wait_for(queue.cancel(tag), self.timeout)
+            except Exception as e:
+                logger.warning(f"Cancel consumer of {queue} failed: {e!r}")
         await super().wait_close()
 
     async def disconnect(self):
@@ -200,15 +217,18 @@ class Oxalis(_Oxalis[Task]):
         if task.name not in self.tasks:
             raise ValueError(f"Task {task} not register")
         task.exchange.set_channel(self.channel)
-        await task.exchange.publish(
-            aio_pika.Message(
-                self.task_codec.encode(task, task_args, task_kwargs),
-                content_type="text/plain",
-                headers=task.headers,
-                priority=task.priority,
+        # publish()'s own timeout doesn't cover waiting for a reconnect
+        await asyncio.wait_for(
+            task.exchange.publish(
+                aio_pika.Message(
+                    self.task_codec.encode(task, task_args, task_kwargs),
+                    content_type="text/plain",
+                    headers=task.headers,
+                    priority=task.priority,
+                ),
+                routing_key=task.routing_key,
             ),
-            routing_key=task.routing_key,
-            timeout=self.timeout,
+            self.timeout,
         )
 
     def register(
@@ -295,9 +315,17 @@ class Oxalis(_Oxalis[Task]):
             await message.ack()
 
     async def load_and_execute_task(self, content: bytes, *args):
+        message: aio_pika.abc.AbstractIncomingMessage = args[0]
         try:
-            message = args[0]
             task, task_args, task_kwargs = self.load_task(content)
+        except Exception as e:
+            # Requeueing a bad message forever makes a hot loop. An unknown task gets
+            # one more chance, as another worker may know it during a rolling update.
+            requeue = isinstance(e, TaskNotFoundError) and not message.redelivered
+            await message.reject(requeue=requeue)
+            logger.warning(f"message not consumed, rejected it with {requeue=}")
+            raise e from None
+        try:
             if self.pool.running:
                 self.pool.spawn(
                     self.exec_task(task, message, *task_args, **task_kwargs),
@@ -318,18 +346,79 @@ class Oxalis(_Oxalis[Task]):
             self.consuming_count -= 1
 
     async def _receive_message(self, queue: Queue):
-        channel = self.connection.channel()
-        self.channels.append(channel)
-        await channel.initialize()
-        await channel.set_qos(
-            prefetch_count=queue.consumer_prefetch_count,
-            prefetch_size=queue.consumer_prefetch_size,
-            global_=queue.global_,
-            timeout=self.timeout,
-        )
+        try:
+            channel: tp.Any = self.connection.channel()
+            self.channels.append(channel)
+            await channel.initialize()
+            # Only robust channels reopen. They restore their Qos, but not our consumer
+            if hasattr(channel, "reopen_callbacks"):
+                channel.reopen_callbacks.add(
+                    lambda *_: self._on_channel_reopen(channel, queue)
+                )
+            await channel.set_qos(
+                prefetch_count=queue.consumer_prefetch_count,
+                prefetch_size=queue.consumer_prefetch_size,
+                global_=queue.global_,
+                timeout=self.timeout,
+            )
+            await self._consume(channel, queue)
+        except Exception:
+            self._set_queue_health(queue, False)
+            raise
+
+    async def _consume(self, channel: aio_pika.abc.AbstractChannel, queue: Queue):
         queue.set_channel(channel)
-        tag = await queue.consume(self._on_message)
+        tag = await queue.consume(self._on_message, timeout=self.timeout)
         self.consumer_tags[tag] = queue
+
+    def _set_queue_health(self, queue: Queue, health: bool):
+        if health:
+            self._broken_queues.discard(queue.name)
+        else:
+            self._broken_queues.add(queue.name)
+        self.health = not self._broken_queues
+
+    def _on_channel_reopen(self, channel: tp.Any, queue: Queue) -> None:
+        # The channel is not usable until its callbacks return, so recover in a task
+        previous = self._recoveries.get(queue.name)
+        if previous:
+            previous.cancel()
+        self._recoveries[queue.name] = asyncio.ensure_future(
+            self._recover_consumer(channel, queue)
+        )
+
+    async def _recover_consumer(self, channel: tp.Any, queue: Queue):
+        for tag, q in list(self.consumer_tags.items()):
+            if q is queue:
+                del self.consumer_tags[tag]
+        while self.running:
+            # A failed attempt may close the channel and so start a new recovery,
+            # which has to wait too
+            if queue.name in self._broken_queues:
+                await asyncio.sleep(self.timeout)
+            try:
+                await tp.cast(tp.Any, self.channel).ready()
+                await channel.ready()
+                # Non durable ones are gone if the broker restarted
+                await self.declare([queue])
+                for q, e, k in self.bindings:
+                    if q.name == queue.name:
+                        await self.declare([e])
+                        await self.bind(queue, e, k)
+                await self._consume(channel, queue)
+            except Exception as e:
+                self._set_queue_health(queue, False)
+                logger.warning(f"Recover consumer of {queue} failed: {e!r}")
+            else:
+                self._set_queue_health(queue, True)
+                logger.info(f"Recovered consumer of {queue}")
+                break
+        # Not needed to consume this queue, so a failure must not stop it
+        for exchange in list(self.exchanges):
+            try:
+                await self.declare([exchange])
+            except Exception as e:
+                logger.warning(f"Declare {exchange} again failed: {e!r}")
 
     def _run_worker(self):
         """

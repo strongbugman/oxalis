@@ -55,13 +55,10 @@ class Task(_Task[PARAM, RT]):
         partition: int | None = None,
         **__,
     ) -> TASK_TV:
-        self.key = key
-        self.partition = partition
-        return self
-
-    def clean_config(self) -> None:
-        self.key = None
-        self.partition = None
+        task = super().config()
+        task.key = key
+        task.partition = partition
+        return task
 
 
 class Oxalis(_Oxalis[Task]):
@@ -70,7 +67,7 @@ class Oxalis(_Oxalis[Task]):
         kafka_url: str,
         task_cls: tp.Type[Task] = Task,
         task_codec: TaskCodec = TaskCodec(),
-        pool: Pool = Pool(name="default", limit=-1),
+        pool: tp.Optional[Pool] = None,
         timeout: float = 5.0,
         worker_num: int = 0,
         test: bool = False,
@@ -82,7 +79,7 @@ class Oxalis(_Oxalis[Task]):
         super().__init__(
             task_cls,
             task_codec=task_codec,
-            pool=pool,
+            pool=pool or Pool(name="default", limit=-1),
             timeout=timeout,
             worker_num=worker_num,
             test=test,
@@ -159,12 +156,25 @@ class Oxalis(_Oxalis[Task]):
     ):
         offsets = sorted([msg.offset for msg in messages])
         assert offsets
+        tasks = [asyncio.ensure_future(self._consume(message)) for message in messages]
+        try:
+            await self._commit_consumed(topic, consumer, offsets, tasks)
+        finally:
+            # Force close only cancels this batch, not the tasks it started
+            for task in tasks:
+                task.cancel()
+
+    async def _commit_consumed(
+        self,
+        topic: Topic,
+        consumer: aiokafka.AIOKafkaConsumer,
+        offsets: tp.List[int],
+        tasks: tp.Sequence[asyncio.Future],
+    ):
         consumed_offsets = set()
         committed_offsets: tp.Set[int] = set()
         offset_index = 0
-        for cor in asyncio.as_completed(
-            [self._consume(message) for message in messages]
-        ):
+        for cor in asyncio.as_completed(tasks):
             msg: aiokafka.ConsumerRecord = await cor
             consumed_offsets.add(msg.offset)
             # commit minimum consumed message offset

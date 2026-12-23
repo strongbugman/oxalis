@@ -1,0 +1,64 @@
+name: Test and Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pipx install poetry
+      - run: docker compose -f docker-compose.test.yml up -d --wait redis rabbitmq kafka
+      - run: poetry env use python && make test
+      - if: failure()
+        run: docker compose -f docker-compose.test.yml logs --tail 100
+
+  # Publishes the version in pyproject.toml if PyPI doesn't have it. PyPI comes first,
+  # so a failed run can be repeated without removing a tag.
+  release:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write # PyPI Trusted Publishing
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pipx install poetry
+      - id: state
+        run: |
+          VERSION=$(poetry version -s)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/oxalis/$VERSION/json")
+          case "$CODE" in
+            200) echo "publish=false" >> "$GITHUB_OUTPUT" ;;
+            404) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "Unexpected PyPI status $CODE"; exit 1 ;;
+          esac
+      - run: poetry build
+      - if: steps.state.outputs.publish == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Ensure tag and GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.state.outputs.version }}
+        run: |
+          gh release view "$VERSION" >/dev/null 2>&1 ||
+            gh release create "$VERSION" dist/* --target "$GITHUB_SHA" --title "$VERSION" --notes "See CHANGELOG.md"

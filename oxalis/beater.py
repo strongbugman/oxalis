@@ -6,7 +6,7 @@ import typing as tp
 
 from croniter import croniter
 
-from .base import Oxalis, Task, logger
+from .base import Oxalis, Task, ensure_event_loop, logger
 
 
 class Beater:
@@ -19,6 +19,7 @@ class Beater:
         self.running = False
 
     def register(self, cron: str, task: Task):
+        """`cron` is evaluated in UTC, not in the local time zone"""
         self.tasks.append(task)
         self.crons.append(cron)
         self.croniteres.append(croniter(cron))
@@ -52,11 +53,12 @@ class Beater:
         self.running = True
         signal.signal(signal.SIGINT, self.close)
         signal.signal(signal.SIGTERM, self.close)
-        asyncio.get_event_loop().run_until_complete(self.oxalis.connect())
+        loop = ensure_event_loop()
+        loop.run_until_complete(self.oxalis.connect())
         for i in range(len(self.tasks)):
             logger.info(f"Beat task: {self.tasks[i]} at <{self.crons[i]}> ...")
             self.futures.append(asyncio.ensure_future(self.beat(i)))
-        asyncio.get_event_loop().run_until_complete(self._run())
-        asyncio.get_event_loop().run_until_complete(self.oxalis.disconnect())
+        loop.run_until_complete(self._run())
+        loop.run_until_complete(self.oxalis.disconnect())
         os.remove(self.oxalis.READY_FILE_PATH)
         os.remove(self.oxalis.HEARTBEAT_FILE_PATH)
