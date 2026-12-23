@@ -5,10 +5,9 @@ import typing as tp
 
 import aio_pika
 
-from .base import PARAM, RT
+from .base import PARAM, RT, TaskCodec, TaskNotFoundError, logger
 from .base import Oxalis as _Oxalis
 from .base import Task as _Task
-from .base import TaskCodec, TaskNotFoundError, logger
 from .pool import Pool
 
 TASK_TV = tp.TypeVar("TASK_TV", bound="Task")
@@ -163,7 +162,6 @@ class Oxalis(_Oxalis[Task]):
         self.routing_keys: tp.Dict[str, str] = {}
         self.channels: tp.List[aio_pika.abc.AbstractChannel] = []
         self.consumer_tags: tp.Dict[aio_pika.queue.ConsumerTag, Queue] = {}
-        self._broken_queues: tp.Set[str] = set()
         self._recoveries: tp.Dict[str, asyncio.Future] = {}
         if self.pool.concurrency >= 0:
             raise ValueError(
@@ -363,20 +361,13 @@ class Oxalis(_Oxalis[Task]):
             )
             await self._consume(channel, queue)
         except Exception:
-            self._set_queue_health(queue, False)
+            self._set_consumer_health(queue.name, False)
             raise
 
     async def _consume(self, channel: aio_pika.abc.AbstractChannel, queue: Queue):
         queue.set_channel(channel)
         tag = await queue.consume(self._on_message, timeout=self.timeout)
         self.consumer_tags[tag] = queue
-
-    def _set_queue_health(self, queue: Queue, health: bool):
-        if health:
-            self._broken_queues.discard(queue.name)
-        else:
-            self._broken_queues.add(queue.name)
-        self.health = not self._broken_queues
 
     def _on_channel_reopen(self, channel: tp.Any, queue: Queue) -> None:
         # The channel is not usable until its callbacks return, so recover in a task
@@ -394,7 +385,7 @@ class Oxalis(_Oxalis[Task]):
         while self.running:
             # A failed attempt may close the channel and so start a new recovery,
             # which has to wait too
-            if queue.name in self._broken_queues:
+            if queue.name in self._broken_consumers:
                 await asyncio.sleep(self.timeout)
             try:
                 await tp.cast(tp.Any, self.channel).ready()
@@ -407,10 +398,10 @@ class Oxalis(_Oxalis[Task]):
                         await self.bind(queue, e, k)
                 await self._consume(channel, queue)
             except Exception as e:
-                self._set_queue_health(queue, False)
+                self._set_consumer_health(queue.name, False)
                 logger.warning(f"Recover consumer of {queue} failed: {e!r}")
             else:
-                self._set_queue_health(queue, True)
+                self._set_consumer_health(queue.name, True)
                 logger.info(f"Recovered consumer of {queue}")
                 break
         # Not needed to consume this queue, so a failure must not stop it
@@ -434,4 +425,4 @@ class Oxalis(_Oxalis[Task]):
                 queues.append(q)
 
         for q in queues:
-            asyncio.ensure_future(self._receive_message(q))
+            self._run_background(self._receive_message(q))

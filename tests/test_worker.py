@@ -52,6 +52,26 @@ def test_close_gracefully(tmp_path, signum, to_group):
             os.killpg(master.pid, signal.SIGKILL)
 
 
+def test_late_forwarded_signal_is_not_a_second_one(tmp_path):
+    master = subprocess.Popen(
+        [sys.executable, "-c", APP.replace("sleep(1.5)", "sleep(3)"), str(tmp_path)],
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert [master.stdout.readline() for _ in range(2)] == ["start\n"] * 2
+        os.kill(master.pid, signal.SIGSTOP)
+        os.killpg(master.pid, signal.SIGTERM)
+        time.sleep(1.5)
+        os.kill(master.pid, signal.SIGCONT)
+        out, _ = master.communicate(timeout=10)
+        assert out == "finish\n" * 2
+    finally:
+        if master.poll() is None:
+            os.killpg(master.pid, signal.SIGKILL)
+
+
 def test_second_signal_forces_close(tmp_path):
     master = subprocess.Popen(
         [sys.executable, "-c", APP.replace("sleep(1.5)", "sleep(60)"), str(tmp_path)],
@@ -62,7 +82,7 @@ def test_second_signal_forces_close(tmp_path):
     try:
         assert [master.stdout.readline() for _ in range(2)] == ["start\n"] * 2
         master.terminate()
-        time.sleep(1.2)
+        time.sleep(0.3)
         master.terminate()
         out, _ = master.communicate(timeout=10)
         assert out == ""

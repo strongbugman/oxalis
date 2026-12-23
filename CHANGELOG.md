@@ -23,8 +23,14 @@
 - AMQP: `delay()` fails after `timeout` seconds without a connection.
 - Workers and the beater start on Python 3.14.
 - The master passes `SIGTERM` and `SIGINT` to its workers.
-- A second signal stops waiting workers at once.
+- A second signal stops waiting workers at once, one signal to the process group is never counted twice.
 - Redis: the delay scheduler survives connection errors and moves messages atomically.
+- Redis: consumers resume after a connection error, they stopped for good.
+- Redis: waiting for messages ends before the client's socket timeout, which is 5 seconds by default in recent
+  redis-py versions. A message could get lost if both ended at the same time.
+- Redis: delayed messages wait for a subscriber of their `PubsubQueue`, and a target which can't be written doesn't
+  block others.
+- Redis: a big backlog of delayed messages for unknown tasks doesn't slow down other delayed messages.
 - Redis: several `PubsubQueue`s in one app all receive messages.
 - Redis: a task timeout above 300 seconds is respected.
 - Redis: `register(pool=...)` limits the concurrency of a task, it was ignored.

@@ -1,32 +1,35 @@
 all: test
 
-version = `poetry version -s`
+.PHONY: all install lint format test test-all brokers brokers-down build clean
 
 install:
-	poetry install
+	uv sync --all-extras
+
+lint:
+	uv run ruff check oxalis tests
+	uv run ruff format --check oxalis tests
+	uv run mypy --ignore-missing-imports oxalis
 
 format:
-	poetry run black .
-	poetry run isort .
+	-uv run ruff check --fix oxalis tests
+	uv run ruff format oxalis tests
 
-test: install
-	poetry run black . --check
-	poetry run isort -c .
-	poetry run flake8 .
-	poetry run mypy --ignore-missing-imports oxalis
-	poetry run pytest --cov oxalis --cov-report term-missing
+# needs the brokers, see tests/conftest.py for the urls
+test: install lint
+	uv run pytest --cov oxalis --cov-report term-missing tests/
 
-tag: install
-	git tag $(version) -m "Release of version $(version)"
+test-all: install
+	uv run --with nox --with nox-uv nox
 
-pypi_release: install
-	poetry build
-	poetry publish
+brokers:
+	docker compose -f docker-compose.test.yml up -d --wait redis rabbitmq kafka
 
-github_release:
-	git push && git push origin --tags
+brokers-down:
+	docker compose -f docker-compose.test.yml down -v
 
-release: tag github_release pypi_release
+build:
+	rm -rf dist build
+	uv build
 
 clean:
-	rm -rf .eggs *.egg-info dist build
+	rm -rf .eggs *.egg-info dist build .pytest_cache .coverage .ruff_cache .mypy_cache .nox .venv
