@@ -1,20 +1,20 @@
 all: test
 
-version = `python -c 'import pkg_resources; print(pkg_resources.get_distribution("oxalis").version)'`
+version = `poetry version -s`
 
 install:
 	poetry install
 
 format:
-	black .
-	isort .
+	poetry run black .
+	poetry run isort .
 
 test: install
-	black . --check
-	isort -c oxalis
-	flake8 .
-	mypy --ignore-missing-imports oxalis
-	pytest --cov oxalis --cov-report term-missing
+	poetry run black . --check
+	poetry run isort -c .
+	poetry run flake8 .
+	poetry run mypy --ignore-missing-imports oxalis
+	poetry run pytest --cov oxalis --cov-report term-missing
 
 tag: install
 	git tag $(version) -m "Release of version $(version)"
