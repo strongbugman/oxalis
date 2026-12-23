@@ -24,14 +24,26 @@ async def broker():
     consumer = aiokafka.AIOKafkaConsumer(
         "test1", bootstrap_servers=KAFKA_URL, group_id="warmup"
     )
-    await asyncio.wait_for(consumer.start(), 60)
-    await consumer.stop()
+    await consumer.start()
+    try:
+        deadline = time.monotonic() + 60
+        while not consumer.assignment():
+            assert time.monotonic() < deadline, "no partition assigned"
+            await consumer.getmany(timeout_ms=200)
+    finally:
+        await consumer.stop()
 
 
 @pytest.mark.asyncio
 async def test_kafka(broker):
-    topic = Topic(name="test1", consumer_count=1)
-    topic2 = Topic(name="test2", pause=True, enable_auto_commit=False, consumer_count=1)
+    topic = Topic(name="test1", consumer_count=1, auto_offset_reset="earliest")
+    topic2 = Topic(
+        name="test2",
+        pause=True,
+        enable_auto_commit=False,
+        consumer_count=1,
+        auto_offset_reset="earliest",
+    )
     app = Oxalis(KAFKA_URL, default_topic=topic, timeout=1)
     await app.connect()
     x = 1

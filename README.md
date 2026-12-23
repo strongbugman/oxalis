@@ -305,6 +305,17 @@ async def task2():
 
 Support by RabbitMq's [plugin](https://blog.rabbitmq.com/posts/2015/04/scheduling-messages-with-rabbitmq)
 
+## Kafka Backend Detail
+
+```python
+from oxalis.kafka import Oxalis, Topic
+
+oxalis = Oxalis("kafka:9092", default_topic=Topic("tasks", auto_offset_reset="earliest"))
+```
+
+Extra `Topic` arguments are passed to `aiokafka.AIOKafkaConsumer`. Its default `auto_offset_reset="latest"` makes a new
+consumer group skip tasks sent before its first worker started, use `"earliest"` to run them.
+
 ## Development
 
 ```shell
