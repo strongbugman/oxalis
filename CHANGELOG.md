@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.1 (2026-12-23)
+
+### Fixed
+
+- Kafka: consumers which can't start or get an error while consuming are replaced after `timeout` seconds, they
+  stopped for good. Running tasks still commit their offsets first.
+- Kafka: `health` is false while any consumer is broken.
+- Kafka: a worker can be closed without a connection to the broker, it waited forever. Messages without a committed
+  offset are delivered again.
+
 ## 0.7.0 (2026-12-23)
 
 ### Breaking

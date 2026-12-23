@@ -341,6 +341,12 @@ oxalis = Oxalis("kafka:9092", default_topic=Topic("tasks", auto_offset_reset="ea
 Extra `Topic` arguments are passed to `aiokafka.AIOKafkaConsumer`. Its default `auto_offset_reset="latest"` makes a new
 consumer group skip tasks sent before its first worker started, use `"earliest"` to run them.
 
+### Reconnect
+
+`aiokafka` reconnects by itself while a consumer is running. A consumer which can't start or gets an error is replaced after
+`timeout` seconds, meanwhile `health` is false and the worker doesn't update `HEARTBEAT_FILE_PATH`. The worker itself exits
+if there is no broker when it starts. A worker closed without a broker can't commit, so some tasks may run again.
+
 ## Development
 
 Install [uv](https://docs.astral.sh/uv/) first.
