@@ -103,7 +103,11 @@ class Oxalis(_Oxalis[Task]):
         await self.producer.start()
 
     async def disconnect(self):
-        await self.producer.stop()
+        try:
+            # An idempotent producer retries forever without a broker
+            await asyncio.wait_for(self.producer.stop(), self.timeout)
+        except asyncio.TimeoutError:
+            logger.warning("Producer not stopped in time, unsent messages are lost")
         for consumer in self.consumers:
             self._stop_consumer(consumer)
         if self._stopping:
@@ -323,7 +327,8 @@ class Oxalis(_Oxalis[Task]):
                     await pool.wait_done()
 
     def _run_worker(self):
-        for t in self.topics:
-            for i in range(t.consumer_count):
-                # A working consumer must not hide a broken one of the same topic
-                self._run_background(self._start_consumer(t, f"{t.name}-{i}"))
+        # A working consumer must not hide a broken one of the same topic, and several
+        # topics may have the same name
+        topics = [t for t in self.topics for _ in range(t.consumer_count)]
+        for i, t in enumerate(topics):
+            self._run_background(self._start_consumer(t, f"{t.name}-{i}"))

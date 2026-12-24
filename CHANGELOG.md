@@ -8,7 +8,7 @@
   stopped for good. Running tasks still commit their offsets first.
 - Kafka: `health` is false while any consumer is broken.
 - Kafka: a worker can be closed without a connection to the broker, it waited forever. Messages without a committed
-  offset are delivered again.
+  offset are delivered again, unsent messages of an idempotent producer are lost.
 
 ## 0.7.0 (2026-12-23)
 

@@ -258,8 +258,13 @@ async def test_running_task_commits_before_consumer_is_replaced(fake_broker):
     await close(app)
 
 
-async def test_broken_consumer_is_not_hidden_by_another(fake_broker, monkeypatch):
-    app = fake_app(consumer_count=2)
+@pytest.mark.parametrize("same_topic", [True, False])
+async def test_broken_consumer_is_not_hidden_by_another(
+    fake_broker, monkeypatch, same_topic
+):
+    app = fake_app(consumer_count=2 if same_topic else 1)
+    if not same_topic:
+        app.topics.add(Topic("t", consumer_count=1))
     start = FakeConsumer.start
 
     async def second_fails(self):
@@ -308,3 +313,13 @@ async def test_stop_without_broker_does_not_block(fake_broker):
     await asyncio.wait_for(app.disconnect(), 2)
     assert not new.stopped
     assert not app._stopping
+
+
+async def test_hanging_producer_does_not_block_disconnect(fake_broker):
+    app = fake_app()
+    app.producer = types.SimpleNamespace(stop=lambda: asyncio.sleep(60))
+    app._run_worker()
+    await wait_for(lambda: fake_broker.consumers)
+    await close(app)
+    await asyncio.wait_for(app.disconnect(), 2)
+    assert fake_broker.consumers[0].stopped
