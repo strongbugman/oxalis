@@ -103,23 +103,29 @@ class Oxalis(_Oxalis[Task]):
         await self.producer.start()
 
     async def disconnect(self):
-        try:
-            # An idempotent producer retries forever without a broker
-            await asyncio.wait_for(self.producer.stop(), self.timeout)
-        except asyncio.TimeoutError:
-            logger.warning("Producer not stopped in time, unsent messages are lost")
+        self._stop_in_background(self.producer.stop())
         for consumer in self.consumers:
             self._stop_consumer(consumer)
-        if self._stopping:
-            _, pending = await asyncio.wait(self._stopping, timeout=self.timeout)
-            if pending:
-                logger.warning(
-                    f"{len(pending)} consumers not stopped in time, messages without "
-                    "a committed offset will be delivered again"
-                )
-                for stop in pending:
-                    stop.cancel()
-                await asyncio.wait(pending)
+        # Without a broker this may last until it is back, or forever. Cleanup goes on in
+        # the background if the process does
+        _, pending = await asyncio.wait(self._stopping, timeout=self.timeout)
+        if pending:
+            logger.warning(
+                "Kafka clients not stopped in time. If the process exits now, unsent "
+                "messages are lost and uncommitted ones are delivered again"
+            )
+
+    def _stop_in_background(self, stop: tp.Coroutine) -> asyncio.Future:
+        async def run():
+            try:
+                await stop
+            except Exception as e:
+                logger.warning(f"Stop kafka client failed: {e!r}")
+
+        task = asyncio.ensure_future(run())
+        self._stopping.add(task)
+        task.add_done_callback(self._stopping.discard)
+        return task
 
     async def send_task(self, task: Task, *task_args, **task_kwargs):
         if task.name not in self.tasks:
@@ -286,15 +292,9 @@ class Oxalis(_Oxalis[Task]):
                     await consumer.commit()
                 except Exception as e:
                     logger.debug(f"Commit before stop failed: {e!r}")
-            try:
-                await consumer.stop()
-            except Exception as e:
-                logger.warning(f"Stop consumer failed: {e!r}")
+            await consumer.stop()
 
-        task = asyncio.ensure_future(stop())
-        self._stopping.add(task)
-        task.add_done_callback(self._stopping.discard)
-        return task
+        return self._stop_in_background(stop())
 
     async def _consume_topic(
         self,

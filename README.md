@@ -222,6 +222,8 @@ async def custom_task():
     print("Hello oxalis")
 ```
 
+Queues with the same name are one queue. If their `consumer_count` differs, the lowest is used.
+
 A received task which waits for its pool still occupies a place of its queue. Give a slow, limited task its own queue
 to not block others.
 

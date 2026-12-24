@@ -312,14 +312,21 @@ async def test_stop_without_broker_does_not_block(fake_broker):
     await close(app)
     await asyncio.wait_for(app.disconnect(), 2)
     assert not new.stopped
-    assert not app._stopping
+    # goes on in the background if the process does
+    fake_broker.reachable.set()
+    await wait_for(lambda: new.stopped and not app._stopping)
 
 
 async def test_hanging_producer_does_not_block_disconnect(fake_broker):
     app = fake_app()
-    app.producer = types.SimpleNamespace(stop=lambda: asyncio.sleep(60))
+    reachable = asyncio.Event()
+    app.producer = types.SimpleNamespace(stop=reachable.wait)
     app._run_worker()
     await wait_for(lambda: fake_broker.consumers)
     await close(app)
     await asyncio.wait_for(app.disconnect(), 2)
     assert fake_broker.consumers[0].stopped
+    # neither cancelled nor forgotten
+    assert len(app._stopping) == 1
+    reachable.set()
+    await wait_for(lambda: not app._stopping)

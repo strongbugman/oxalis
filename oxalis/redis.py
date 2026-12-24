@@ -250,9 +250,9 @@ class Oxalis(_Oxalis[Task]):
         socket_timeout = getattr(connection, "socket_timeout", None)
         return min(self.timeout, socket_timeout / 2) if socket_timeout else self.timeout
 
-    async def _on_consumer_error(self, queue: Queue, e: Exception):
-        self._set_consumer_health(queue.name, False)
-        logger.warning(f"Consume {queue.name} failed, retry later: {e!r}")
+    async def _on_consumer_error(self, name: str, e: Exception):
+        self._set_consumer_health(name, False)
+        logger.warning(f"Consume {name} failed, retry later: {e!r}")
         await asyncio.sleep(self.timeout)
 
     async def _receive_message(self, queue: Queue):
@@ -266,7 +266,7 @@ class Oxalis(_Oxalis[Task]):
                 try:
                     content = await self.client.blpop(queue.name, timeout=timeout)
                 except Exception as e:
-                    await self._on_consumer_error(queue, e)
+                    await self._on_consumer_error(queue.name, e)
                     continue
                 self._set_consumer_health(queue.name, True)
                 if content:
@@ -284,6 +284,7 @@ class Oxalis(_Oxalis[Task]):
         pool = Pool(name=queue.name, concurrency=queue.consumer_count, timeout=None)
         self.pools.append(pool)
         self.consuming_count += 1
+        name = f"{queue.name}(pubsub)"  # there may be a list with the same name
         # A pubsub connection can't be read by several consumers
         pubsub = self.client.pubsub()
         try:
@@ -298,9 +299,9 @@ class Oxalis(_Oxalis[Task]):
                     with suppress(Exception):
                         await pubsub.close()
                     pubsub = self.client.pubsub()
-                    await self._on_consumer_error(queue, e)
+                    await self._on_consumer_error(name, e)
                     continue
-                self._set_consumer_health(queue.name, True)
+                self._set_consumer_health(name, True)
                 if content:
                     await pool.wait_spawn(self.on_message_receive(content["data"]))
         finally:
@@ -309,19 +310,25 @@ class Oxalis(_Oxalis[Task]):
             finally:
                 self.consuming_count -= 1
 
-    def _run_worker(self):
+    def _run_worker(self) -> None:
         """
         Limit queue consume concurrency by pool
         """
-        queue_names = set()
-        pubsub_queue_names = set()
+        # Several queue objects with one name are one queue
+        queues: tp.Dict[str, Queue] = {}
+        pubsub_queues: tp.Dict[str, Queue] = {}
         for t in self.tasks.values():
-            if isinstance(t.queue, PubsubQueue):
-                pubsub_queue_names.add(t.queue)
-            else:
-                queue_names.add(t.queue)
-        for queue in queue_names:
+            same_kind = pubsub_queues if isinstance(t.queue, PubsubQueue) else queues
+            queue = same_kind.setdefault(t.queue.name, t.queue)
+            if queue.consumer_count != t.queue.consumer_count:
+                logger.warning(
+                    f"{queue.name} has different consumer counts, the lowest is used"
+                )
+                same_kind[queue.name] = min(
+                    queue, t.queue, key=lambda q: q.consumer_count
+                )
+        for queue in queues.values():
             self._run_background(self._receive_message(queue))
-        for queue in pubsub_queue_names:
+        for queue in pubsub_queues.values():
             self._run_background(self._receive_pubsub_message(queue))
         self._run_background(self._schedule_delayed_message())
