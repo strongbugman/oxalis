@@ -408,3 +408,59 @@ async def test_blpop_ends_before_socket_timeout():
     assert timeout(socket_timeout=5) == 2.5
     assert timeout(socket_timeout=60) == 5
     assert timeout(socket_timeout=None) == 5
+
+
+async def test_queues_with_one_name_are_one_queue(redis, caplog):
+    app = Oxalis(redis, timeout=0.2)
+    running = 0
+    peak = 0
+    news = []
+
+    async def work():
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.05)
+        running -= 1
+
+    for i, count in enumerate((3, 2, 4)):
+        app.register(task_name=f"t{i}", queue=Queue("same", consumer_count=count))(work)
+    for i in range(2):
+        app.register(task_name=f"news{i}", queue=PubsubQueue("same"))(
+            lambda i=i: news.append(i)
+        )
+    for _ in range(4):
+        for i in range(3):
+            await app.tasks[f"t{i}"].delay()
+
+    async def publish():
+        await asyncio.sleep(0.2)
+        await app.tasks["news0"].delay()
+        await app.tasks["news1"].delay()
+
+    publishing = asyncio.ensure_future(publish())
+    await run_for(app, 1)
+    await publishing
+    assert await redis.llen(app.tasks["t0"].queue.name) == 0
+    assert peak == 2
+    assert sorted(news) == [0, 1]  # once each
+    assert "different consumer counts" in caplog.text
+
+
+async def test_pubsub_does_not_hide_broken_queue(redis, monkeypatch):
+    app = Oxalis(redis, timeout=0.05)
+    app.register(task_name="a", queue=Queue("same"))(lambda: None)
+    app.register(task_name="b", queue=PubsubQueue("same"))(lambda: None)
+
+    async def fail(*_, **__):
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(redis, "blpop", fail)
+    app.running = True
+    app._run_worker()
+    await wait_for(lambda: not app.health)
+    for _ in range(40):
+        await asyncio.sleep(0.01)
+        assert not app.health
+    app.close_worker()
+    await asyncio.wait_for(app.wait_close(), 5)

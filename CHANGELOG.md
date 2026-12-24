@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.2 (2026-12-24)
+
+### Fixed
+
+- Redis: several `Queue` or `PubsubQueue` objects with the same name are one queue. Each had its own consumer, so
+  `consumer_count` was exceeded and every pubsub message was executed once per object. If their `consumer_count`
+  differs, the lowest is used and a warning is logged.
+- Redis: a working `PubsubQueue` no longer hides a broken `Queue` with the same name from `health`.
+- Kafka: if a client can't be stopped in time, `disconnect()` lets it finish in the background instead of leaving its
+  connections open.
+
 ## 0.7.1 (2026-12-23)
 
 ### Fixed
