@@ -91,6 +91,8 @@ class Oxalis(_Oxalis[Task]):
         self.producer_kwargs = producer_kwargs or {}
         self.producer: aiokafka.AIOKafkaProducer
         self.consumers: tp.List[aiokafka.AIOKafkaConsumer] = []
+        self._auto_commit_consumers: tp.Set[aiokafka.AIOKafkaConsumer] = set()
+        self._stopping: tp.Set[asyncio.Future] = set()
 
     async def connect(self):
         self.producer = aiokafka.AIOKafkaProducer(
@@ -101,9 +103,23 @@ class Oxalis(_Oxalis[Task]):
         await self.producer.start()
 
     async def disconnect(self):
-        await self.producer.stop()
+        try:
+            # An idempotent producer retries forever without a broker
+            await asyncio.wait_for(self.producer.stop(), self.timeout)
+        except asyncio.TimeoutError:
+            logger.warning("Producer not stopped in time, unsent messages are lost")
         for consumer in self.consumers:
-            await consumer.stop()
+            self._stop_consumer(consumer)
+        if self._stopping:
+            _, pending = await asyncio.wait(self._stopping, timeout=self.timeout)
+            if pending:
+                logger.warning(
+                    f"{len(pending)} consumers not stopped in time, messages without "
+                    "a committed offset will be delivered again"
+                )
+                for stop in pending:
+                    stop.cancel()
+                await asyncio.wait(pending)
 
     async def send_task(self, task: Task, *task_args, **task_kwargs):
         if task.name not in self.tasks:
@@ -200,54 +216,119 @@ class Oxalis(_Oxalis[Task]):
                         f"Topic<{msg.topic}> commit offset<{offset}> failed: {e}"
                     )
 
-    async def _start_consumer(self, topic: Topic):
+    async def _start_consumer(self, topic: Topic, name: str):
+        """Consume until the worker closes, with a new consumer after each error"""
         self.consuming_count += 1
-        consumer = aiokafka.AIOKafkaConsumer(
-            topic.name,
-            bootstrap_servers=self.kafka_url,
-            group_id=self.group,
-            enable_auto_commit=topic.enable_auto_commit,
-            **topic.consumer_kwargs,
-        )
         pool = Pool(name=topic.name, concurrency=-1, timeout=None)
-        self.consumers.append(consumer)
         self.pools.append(pool)
-        consumer_started = False
         try:
-            await consumer.start()
-            consumer_started = True
-            await asyncio.sleep(
-                self.timeout
-            )  # wait for rebalancing when boost same topic's consumer in same time
             while self.running:
-                data = await consumer.getmany(
-                    max_records=topic.batch_count, timeout_ms=self.timeout * 100
+                consumer = aiokafka.AIOKafkaConsumer(
+                    topic.name,
+                    bootstrap_servers=self.kafka_url,
+                    group_id=self.group,
+                    enable_auto_commit=topic.enable_auto_commit,
+                    **topic.consumer_kwargs,
                 )
-                if not data:
-                    if pool.done and topic.pause:
-                        consumer.resume(*consumer.assignment())
-                else:
-                    cors = [
-                        self._batch_consume(topic, consumer, msgs)
-                        for _, msgs in data.items()
-                    ]
-                    if topic.pause:
-                        assert pool.done  # in case
+                self.consumers.append(consumer)
+                if topic.enable_auto_commit:
+                    self._auto_commit_consumers.add(consumer)
+                try:
+                    if await self._wait_started(consumer):
+                        await self._consume_topic(topic, consumer, pool, name)
+                        await asyncio.sleep(self.timeout)  # wait for committing
                         consumer.pause(*consumer.assignment())
-                    for cor in cors:
-                        pool.spawn(cor)
-                    if not topic.pause:
-                        await pool.wait_done()
-        except Exception as e:
-            self.health = False
-            raise e from None
+                except Exception as e:
+                    self._set_consumer_health(name, False)
+                    logger.warning(f"Consume {topic.name} failed, retry later: {e!r}")
+                    # Running tasks still commit their offsets with this consumer
+                    await pool.wait_done()
+                    self.consumers.remove(consumer)
+                    await asyncio.wait(
+                        [self._stop_consumer(consumer)], timeout=self.timeout
+                    )
+                    if self.running:
+                        await asyncio.sleep(self.timeout)
+        except Exception:
+            self._set_consumer_health(name, False)
+            raise
         finally:
-            if consumer_started:
-                await asyncio.sleep(self.timeout)  # wait for committing
-                consumer.pause(*consumer.assignment())
             self.consuming_count -= 1
 
+    async def _wait_started(self, consumer: aiokafka.AIOKafkaConsumer) -> bool:
+        """Return False if the worker closes first, joining a group may take forever"""
+        start = asyncio.ensure_future(consumer.start())
+        try:
+            while self.running:
+                done, _ = await asyncio.wait([start], timeout=self.timeout)
+                if done:
+                    start.result()
+                    return True
+            return False
+        finally:
+            if not start.done():
+                start.cancel()
+                await asyncio.wait([start])
+
+    def _stop_consumer(self, consumer: aiokafka.AIOKafkaConsumer) -> asyncio.Future:
+        """
+        This may last until the broker is back, so only wait for it with a timeout. A
+        replaced consumer goes on stopping in the background.
+        """
+        auto_commit = consumer in self._auto_commit_consumers
+        self._auto_commit_consumers.discard(consumer)
+
+        async def stop():
+            if auto_commit:
+                # aiokafka commits in stop() too, but doesn't look for the coordinator
+                # anymore. If that was lost, stop() would never end.
+                try:
+                    await consumer.commit()
+                except Exception as e:
+                    logger.debug(f"Commit before stop failed: {e!r}")
+            try:
+                await consumer.stop()
+            except Exception as e:
+                logger.warning(f"Stop consumer failed: {e!r}")
+
+        task = asyncio.ensure_future(stop())
+        self._stopping.add(task)
+        task.add_done_callback(self._stopping.discard)
+        return task
+
+    async def _consume_topic(
+        self,
+        topic: Topic,
+        consumer: aiokafka.AIOKafkaConsumer,
+        pool: Pool,
+        name: str,
+    ):
+        # wait for rebalancing when boost same topic's consumer in same time
+        await asyncio.sleep(self.timeout)
+        while self.running:
+            data = await consumer.getmany(
+                max_records=topic.batch_count, timeout_ms=self.timeout * 100
+            )
+            self._set_consumer_health(name, True)
+            if not data:
+                if pool.done and topic.pause:
+                    consumer.resume(*consumer.assignment())
+            else:
+                cors = [
+                    self._batch_consume(topic, consumer, msgs)
+                    for _, msgs in data.items()
+                ]
+                if topic.pause:
+                    assert pool.done  # in case
+                    consumer.pause(*consumer.assignment())
+                for cor in cors:
+                    pool.spawn(cor)
+                if not topic.pause:
+                    await pool.wait_done()
+
     def _run_worker(self):
-        for t in self.topics:
-            for _ in range(t.consumer_count):
-                self._run_background(self._start_consumer(t))
+        # A working consumer must not hide a broken one of the same topic, and several
+        # topics may have the same name
+        topics = [t for t in self.topics for _ in range(t.consumer_count)]
+        for i, t in enumerate(topics):
+            self._run_background(self._start_consumer(t, f"{t.name}-{i}"))
